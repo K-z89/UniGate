@@ -1,0 +1,16 @@
+*.aar
+*.xcframework
+*.so
+*.dll
+*.dylib
+dist/
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+coverage/
+*.log
+.DS_Store
