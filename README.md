@@ -10,4 +10,11 @@ Universal VPN client: a Go core (sing-box wrapper, free WARP registration, ping 
 
 ## Status
 
-Scaffolding phase. Core and app implementation lands in follow-up commits.
+Phase 1 MVP: Go core (universal parser, sing-box config compiler with WARP
+detour chain and Gaming Mode, probe engine, bridge/mobile/FFI APIs) and
+Flutter app (Riverpod, SQLite, EN/FA) implemented with unit tests.
+Zero telemetry; credentials are kept in OS secure storage only.
+
+Build helpers live in `scripts/` (`build_android_core.sh`,
+`build_windows_core.ps1`, `build-core.sh`). CI runs Go race tests plus
+Flutter analyze/test (`.github/workflows/ci.yml`).
