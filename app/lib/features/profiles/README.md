@@ -1,3 +1,3 @@
 # profiles
 
-Smart import (QR, clipboard, `.conf`/`.zip` files) and subscription-link management.
+Smart import (clipboard / QR / file), node list with protocol pill, TCP ping + Real Delay (single + test all), sort by latency, MTProto section with Telegram open/copy.

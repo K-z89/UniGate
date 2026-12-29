@@ -1,3 +1,3 @@
 # home
 
-Connect button, one-tap server switch, Auto-Pilot, daily usage and remaining-traffic cards.
+Animated connect button, protocol badge, live speed/session/latency, Quick Switcher sheet, Subscription & Traffic card with 7-day bars, Auto-Pilot/WARP/Gaming toggles.

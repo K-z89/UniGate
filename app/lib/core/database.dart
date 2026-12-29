@@ -1,0 +1,232 @@
+import 'dart:convert';
+
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+
+import 'models.dart';
+
+class AppDatabase {
+  Database? _db;
+
+  Future<Database> get _database async {
+    final existing = _db;
+    if (existing != null) return existing;
+    final dir = await getApplicationSupportDirectory();
+    final db = await openDatabase(
+      p.join(dir.path, 'unigate.db'),
+      version: 1,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE profiles(
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            subscription_secret_key TEXT,
+            subscription_json TEXT,
+            created_at INTEGER NOT NULL
+          )''');
+        await db.execute('''
+          CREATE TABLE nodes(
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            server TEXT NOT NULL,
+            port INTEGER NOT NULL,
+            secret_key TEXT NOT NULL
+          )''');
+        await db.execute('''
+          CREATE TABLE mtproto(
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            host TEXT NOT NULL,
+            port INTEGER NOT NULL,
+            secret_key TEXT NOT NULL
+          )''');
+        await db.execute('''
+          CREATE TABLE usage_daily(
+            day TEXT PRIMARY KEY,
+            up_bytes INTEGER NOT NULL DEFAULT 0,
+            down_bytes INTEGER NOT NULL DEFAULT 0
+          )''');
+        await db.execute('''
+          CREATE TABLE settings(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+          )''');
+      },
+    );
+    _db = db;
+    return db;
+  }
+
+  Future<void> insertProfile(Profile profile) async {
+    final db = await _database;
+    await db.insert(
+      'profiles',
+      <String, Object?>{
+        'id': profile.id,
+        'title': profile.title,
+        'source_type': profile.sourceType,
+        'subscription_secret_key': profile.subscriptionSecretKey,
+        'subscription_json': profile.subscription == null
+            ? null
+            : jsonEncode(profile.subscription!.toJson()),
+        'created_at': profile.createdAtMs,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<Profile>> profiles() async {
+    final db = await _database;
+    final rows = await db.query('profiles', orderBy: 'created_at DESC');
+    return rows.map((row) {
+      final subJson = row['subscription_json'] as String?;
+      return Profile(
+        id: row['id']! as String,
+        title: row['title']! as String,
+        sourceType: row['source_type']! as String,
+        subscriptionSecretKey: row['subscription_secret_key'] as String?,
+        subscription: subJson == null
+            ? null
+            : SubscriptionInfo.fromJson(
+                jsonDecode(subJson) as Map<String, dynamic>,
+              ),
+        createdAtMs: (row['created_at']! as num).toInt(),
+      );
+    }).toList();
+  }
+
+  Future<void> deleteProfile(String profileId) async {
+    final db = await _database;
+    await db.delete('nodes', where: 'profile_id = ?', whereArgs: [profileId]);
+    await db.delete('mtproto', where: 'profile_id = ?', whereArgs: [profileId]);
+    await db.delete('profiles', where: 'id = ?', whereArgs: [profileId]);
+  }
+
+  Future<void> insertNode(NodeProfile node) async {
+    final db = await _database;
+    await db.insert(
+      'nodes',
+      <String, Object?>{
+        'id': node.id,
+        'profile_id': node.profileId,
+        'name': node.name,
+        'protocol': node.protocol,
+        'server': node.server,
+        'port': node.port,
+        'secret_key': node.secretKey,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<NodeProfile>> nodes() async {
+    final db = await _database;
+    final rows = await db.query('nodes', orderBy: 'name ASC');
+    return rows
+        .map(
+          (row) => NodeProfile(
+            id: row['id']! as String,
+            profileId: row['profile_id']! as String,
+            name: row['name']! as String,
+            protocol: row['protocol']! as String,
+            server: row['server']! as String,
+            port: (row['port']! as num).toInt(),
+            secretKey: row['secret_key']! as String,
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> insertMtProto(MtProtoProxy proxy) async {
+    final db = await _database;
+    await db.insert(
+      'mtproto',
+      <String, Object?>{
+        'id': proxy.id,
+        'profile_id': proxy.profileId,
+        'name': proxy.name,
+        'host': proxy.host,
+        'port': proxy.port,
+        'secret_key': proxy.secretKey,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<MtProtoProxy>> mtprotoProxies() async {
+    final db = await _database;
+    final rows = await db.query('mtproto', orderBy: 'name ASC');
+    return rows
+        .map(
+          (row) => MtProtoProxy(
+            id: row['id']! as String,
+            profileId: row['profile_id']! as String,
+            name: row['name']! as String,
+            host: row['host']! as String,
+            port: (row['port']! as num).toInt(),
+            secretKey: row['secret_key']! as String,
+          ),
+        )
+        .toList();
+  }
+
+  Future<List<UsageDay>> usageDays() async {
+    final db = await _database;
+    final rows = await db.query('usage_daily', orderBy: 'day ASC');
+    return rows
+        .map(
+          (row) => UsageDay(
+            day: row['day']! as String,
+            upBytes: (row['up_bytes']! as num).toInt(),
+            downBytes: (row['down_bytes']! as num).toInt(),
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> addUsage(String day, int upBytes, int downBytes) async {
+    final db = await _database;
+    await db.rawInsert(
+      'INSERT INTO usage_daily(day, up_bytes, down_bytes) VALUES(?, ?, ?) '
+      'ON CONFLICT(day) DO UPDATE SET '
+      'up_bytes = up_bytes + excluded.up_bytes, '
+      'down_bytes = down_bytes + excluded.down_bytes',
+      <Object?>[day, upBytes, downBytes],
+    );
+  }
+
+  Future<AppSettings> loadSettings() async {
+    final db = await _database;
+    final rows = await db.query(
+      'settings',
+      where: 'key = ?',
+      whereArgs: <Object?>['app_settings'],
+      limit: 1,
+    );
+    if (rows.isEmpty) return const AppSettings();
+    try {
+      return AppSettings.fromJson(
+        jsonDecode(rows.first['value']! as String) as Map<String, dynamic>,
+      );
+    } on FormatException {
+      return const AppSettings();
+    }
+  }
+
+  Future<void> saveSettings(AppSettings settings) async {
+    final db = await _database;
+    await db.insert(
+      'settings',
+      <String, Object?>{
+        'key': 'app_settings',
+        'value': jsonEncode(settings.toJson()),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+}
