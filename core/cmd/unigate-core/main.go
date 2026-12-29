@@ -16,7 +16,7 @@ import (
 	"github.com/Mrzinex/UniGate/core/parser"
 )
 
-const version = "0.1.0"
+const version = bridge.Version
 
 func main() {
 	if len(os.Args) < 2 {

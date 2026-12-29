@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -9,6 +10,8 @@ import 'database.dart';
 import 'log_redact.dart';
 import 'models.dart';
 import 'secure_store.dart';
+import 'subscription_scheduler.dart';
+import 'traffic.dart';
 
 final databaseProvider = Provider<AppDatabase>((ref) => AppDatabase());
 final secureStoreProvider = Provider<SecureStore>((ref) => SecureStore());
@@ -121,13 +124,32 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         subscriptionSecretKey: subscriptionSecretKey,
         subscription: result.subscription,
         createdAtMs: now,
+        updatedAtMs: now,
       ),
     );
+    final count = await _storeChildren(profileId, result);
+    _ref.read(diagnosticsLogProvider).add(
+          'import type=${result.type} nodes=${result.nodes.length} '
+          'mtproto=${result.mtproto.length}',
+        );
+    await reload();
+    return count;
+  }
+
+  Future<int> _storeChildren(String profileId, ImportResult result) async {
+    final db = _ref.read(databaseProvider);
+    final secure = _ref.read(secureStoreProvider);
     for (var i = 0; i < result.nodes.length; i++) {
       final node = result.nodes[i];
       final nodeId = node.id.isEmpty ? '$profileId-node-$i' : node.id;
       final secretKey = SecureStore.nodeRawKey(nodeId);
-      await secure.write(secretKey, node.raw);
+      // Store the full parser node JSON (credentials included) in secure
+      // storage; nodes imported from Clash/sing-box JSON may have no raw
+      // URI to re-parse at connect time.
+      await secure.write(
+        secretKey,
+        node.nodeJson.isNotEmpty ? jsonEncode(node.nodeJson) : node.raw,
+      );
       await db.insertNode(
         NodeProfile(
           id: nodeId,
@@ -156,12 +178,60 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         ),
       );
     }
+    return result.nodes.length + result.mtproto.length;
+  }
+
+  /// Re-fetches one subscription profile through the core (which performs
+  /// the HTTPS fetch and parses quota headers), replacing its nodes and
+  /// quota metadata. The stored URL stays in secure storage and is never
+  /// logged. On failure the previous nodes are kept.
+  Future<void> refreshSubscription(Profile profile) async {
+    final secretKey = profile.subscriptionSecretKey;
+    if (secretKey == null) return;
+    final secure = _ref.read(secureStoreProvider);
+    final url = await secure.read(secretKey);
+    if (url == null || url.isEmpty) {
+      throw const CoreUnavailableException(
+        'subscription_url_missing',
+        'Stored subscription URL is missing.',
+      );
+    }
+    final result = await _ref.read(coreBridgeProvider).parseImport(url);
+    if (result.nodes.isEmpty && result.mtproto.isEmpty) {
+      throw const CoreUnavailableException(
+        'subscription_empty',
+        'Subscription refresh returned no nodes; keeping previous nodes.',
+      );
+    }
+    final db = _ref.read(databaseProvider);
+    for (final node in state.nodes.where((n) => n.profileId == profile.id)) {
+      await secure.delete(node.secretKey);
+    }
+    for (final proxy in state.mtproto.where((m) => m.profileId == profile.id)) {
+      await secure.delete(proxy.secretKey);
+    }
+    await db.deleteProfileChildren(profile.id);
+    await _storeChildren(profile.id, result);
+    await db.updateProfileSubscription(
+      profile.id,
+      result.subscription ?? profile.subscription,
+      DateTime.now().millisecondsSinceEpoch,
+    );
     _ref.read(diagnosticsLogProvider).add(
-          'import type=${result.type} nodes=${result.nodes.length} '
-          'mtproto=${result.mtproto.length}',
+          'subscription refreshed profile=${profile.id} '
+          'nodes=${result.nodes.length}',
         );
     await reload();
-    return result.nodes.length + result.mtproto.length;
+  }
+
+  Future<void> refreshSubscriptionById(String profileId) async {
+    final profiles = await _ref.read(databaseProvider).profiles();
+    for (final profile in profiles) {
+      if (profile.id == profileId) {
+        await refreshSubscription(profile);
+        return;
+      }
+    }
   }
 
   Future<void> deleteProfile(Profile profile) async {
@@ -170,8 +240,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     for (final node in state.nodes.where((n) => n.profileId == profile.id)) {
       await secure.delete(node.secretKey);
     }
-    for (final proxy
-        in state.mtproto.where((m) => m.profileId == profile.id)) {
+    for (final proxy in state.mtproto.where((m) => m.profileId == profile.id)) {
       await secure.delete(proxy.secretKey);
     }
     final subKey = profile.subscriptionSecretKey;
@@ -226,42 +295,107 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
   ConnectionNotifier(this._ref) : super(const ConnectionState());
 
   final Ref _ref;
+  final SessionTrafficTracker _traffic = SessionTrafficTracker();
 
-  Map<String, dynamic> _settingsJson(
+  SessionTrafficTracker get trafficTracker => _traffic;
+
+  /// Builds core `configbuilder.Settings` JSON (snake_case, as documented
+  /// in core/configbuilder). The selected node's full parser JSON is
+  /// obtained by re-parsing its stored raw config through the core, so no
+  /// protocol fields are lost between import and connect.
+  Future<Map<String, dynamic>> _settingsJson(
     AppSettings settings,
     NodeProfile node,
     String raw,
-  ) {
-    return <String, dynamic>{
-      'node': <String, dynamic>{
-        'id': node.id,
-        'tag': node.tag,
+  ) async {
+    final bridge = _ref.read(coreBridgeProvider);
+    Map<String, dynamic> nodeJson = <String, dynamic>{};
+    if (raw.trimLeft().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          nodeJson = decoded.map((k, v) => MapEntry('$k', v));
+        }
+      } on FormatException {
+        nodeJson = <String, dynamic>{};
+      }
+    }
+    if (nodeJson.isEmpty) {
+      try {
+        final parsed = await bridge.parseImport(raw);
+        nodeJson = parsed.nodes.isNotEmpty
+            ? parsed.nodes.first.nodeJson
+            : <String, dynamic>{};
+      } on Object {
+        nodeJson = <String, dynamic>{};
+      }
+    }
+    if (nodeJson.isEmpty) {
+      nodeJson = <String, dynamic>{
         'name': node.name,
         'protocol': node.protocol,
         'server': node.server,
         'port': node.port,
         'raw': raw,
+      };
+    }
+    final routing = switch (settings.routingPreset) {
+      RoutingPreset.global => <String, dynamic>{},
+      RoutingPreset.bypassIran => <String, dynamic>{
+          'bypass_iran': true,
+          'bypass_private': true,
+        },
+      RoutingPreset.bypassLan => <String, dynamic>{'bypass_private': true},
+      RoutingPreset.adBlock => <String, dynamic>{
+          'adblock': true,
+          'bypass_private': true,
+        },
+    };
+    routing['direct_domains'] = settings.customDirectDomains;
+    routing['proxy_domains'] = settings.customProxyDomains;
+    routing['block_domains'] = settings.customBlockDomains;
+
+    var warp = <String, dynamic>{'enabled': false};
+    if (settings.warpEnabled) {
+      final accountJson =
+          await _ref.read(secureStoreProvider).read(SecureStore.warpAccountKey);
+      if (accountJson != null && accountJson.isNotEmpty) {
+        try {
+          final account = jsonDecode(accountJson) as Map<String, dynamic>;
+          warp = <String, dynamic>{
+            'enabled': true,
+            'mode': settings.warpMode == WarpMode.all ? 'all' : 'smart',
+            'private_key': account['private_key'] ?? '',
+            'addresses': account['addresses'] ?? <String>[],
+            'peer_public_key': account['peer_public_key'] ?? '',
+            'endpoint': account['endpoint'] ?? '',
+            'reserved': account['reserved'] ?? <int>[],
+            'mtu': 1280,
+            'custom_domains': settings.warpDomains,
+          };
+        } on FormatException {
+          warp = <String, dynamic>{'enabled': false};
+        }
+      }
+    }
+
+    return <String, dynamic>{
+      'mode': settings.autoPilot ? 'autopilot' : 'manual',
+      'nodes': <Map<String, dynamic>>[nodeJson],
+      'selected': node.name,
+      'platform': Platform.operatingSystem,
+      'gaming': settings.gamingEnabled,
+      'routing': routing,
+      'warp': warp,
+      'split_tunnel': <String, dynamic>{
+        if (Platform.isAndroid)
+          'exclude_packages': settings.splitTunnelApps
+        else
+          'exclude_processes': settings.splitTunnelApps,
       },
-      'routing': <String, dynamic>{
-        'preset': settings.routingPreset.name,
-        'customDirectDomains': settings.customDirectDomains,
-        'customProxyDomains': settings.customProxyDomains,
-        'customBlockDomains': settings.customBlockDomains,
-        'splitTunnelApps': settings.splitTunnelApps,
+      'tun': <String, dynamic>{
+        'mtu': settings.gamingEnabled ? 1280 : 1500,
       },
-      'warp': <String, dynamic>{
-        'enabled': settings.warpEnabled,
-        'mode': settings.warpMode.name,
-        'domains': settings.warpDomains,
-      },
-      'gaming': <String, dynamic>{
-        'enabled': settings.gamingEnabled,
-        'jitterThresholdMs': settings.jitterThresholdMs,
-        'aggressiveKeepalive': settings.aggressiveKeepalive,
-        'gameAppsOnly': settings.gameAppsOnly,
-        'mtu': 1280,
-      },
-      'autoPilot': settings.autoPilot,
     };
   }
 
@@ -274,19 +408,26 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
       final raw =
           await _ref.read(secureStoreProvider).read(node.secretKey) ?? '';
       final bridge = _ref.read(coreBridgeProvider);
-      final built = await bridge.buildConfig(_settingsJson(settings, node, raw));
+      final built = await bridge.buildConfig(
+        await _settingsJson(settings, node, raw),
+      );
       for (final warning in built.warnings) {
         log.add('build warning ${warning.code}: ${warning.message}');
       }
       if (state.running) {
-        await bridge.switchNode(node.tag);
-      } else {
-        await bridge.start(built.config);
+        // The running engine's selector only contains the previous config's
+        // nodes, so switching profiles is a flush + restart, not a bare
+        // selector switch.
+        await _flushSessionTraffic();
+        await bridge.stop();
+        _traffic.end();
       }
+      await bridge.start(built.config);
+      _traffic.begin();
       state = ConnectionState(
         running: true,
-        activeTag: node.tag,
-        since: state.since ?? DateTime.now(),
+        activeTag: built.activeTag ?? node.tag,
+        since: DateTime.now(),
         warnings: built.warnings,
       );
       log.add('connected tag=${node.tag} protocol=${node.protocol}');
@@ -299,16 +440,52 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
     }
   }
 
+  /// Flushes the session's unflushed bytes into `usage_daily`. Safe to call
+  /// repeatedly: the tracker only writes each byte once.
+  Future<void> _flushSessionTraffic() async {
+    try {
+      final stats = await _ref.read(coreBridgeProvider).stats();
+      _traffic.observe(stats.upTotal, stats.downTotal);
+    } on Object {
+      // Core already stopped/unavailable: flush whatever was last observed.
+    }
+    final flushed = await _traffic.flush(
+      dayKey(DateTime.now()),
+      _ref.read(databaseProvider).addUsage,
+    );
+    if (flushed.upBytes > 0 || flushed.downBytes > 0) {
+      _ref.read(diagnosticsLogProvider).add(
+            'session traffic flushed up=${flushed.upBytes} '
+            'down=${flushed.downBytes}',
+          );
+      _ref.invalidate(usageProvider);
+    }
+  }
+
   Future<void> disconnect() async {
     if (state.busy) return;
     state = state.copyWith(busy: true, clearError: true);
+    Object? failure;
     try {
       await _ref.read(coreBridgeProvider).stop();
+    } on Object catch (e) {
+      failure = e;
+    }
+    // Flush even if stop failed: the tracker advances its baseline, so
+    // these bytes cannot be double-counted by a later disconnect.
+    try {
+      await _flushSessionTraffic();
+    } on Object catch (e) {
+      failure ??= e;
+      _ref.read(diagnosticsLogProvider).add('traffic flush failed: $e');
+    }
+    _traffic.end();
+    if (failure == null) {
       state = const ConnectionState();
       _ref.read(diagnosticsLogProvider).add('disconnected');
-    } on Object catch (e) {
-      state = state.copyWith(busy: false, error: '$e');
-      _ref.read(diagnosticsLogProvider).add('disconnect failed: $e');
+    } else {
+      state = state.copyWith(busy: false, error: '$failure');
+      _ref.read(diagnosticsLogProvider).add('disconnect failed: $failure');
     }
   }
 
@@ -343,11 +520,57 @@ final statsProvider = StreamProvider<CoreStats>((ref) {
   return Stream<int>.periodic(const Duration(seconds: 1), (i) => i)
       .asyncMap((_) async {
     try {
-      return await bridge.stats();
+      final stats = await bridge.stats();
+      ref
+          .read(connectionProvider.notifier)
+          .trafficTracker
+          .observe(stats.upTotal, stats.downTotal);
+      return stats;
     } on Object {
       return const CoreStats();
     }
   });
+});
+
+/// Subscription auto-update scheduler, armed from the stored interval and
+/// re-armed whenever the setting changes. Watched once from the app shell
+/// so it lives for the whole session.
+final subscriptionSchedulerProvider = Provider<SubscriptionScheduler>((ref) {
+  final scheduler = SubscriptionScheduler(
+    loadItems: () async {
+      final profiles = await ref.read(databaseProvider).profiles();
+      return profiles
+          .where((profile) => profile.isSubscription)
+          .map(
+            (profile) => SubscriptionScheduleItem(
+              profileId: profile.id,
+              lastUpdatedMs: profile.lastUpdatedMs,
+              updateIntervalHours: profile.subscription?.updateIntervalHours,
+            ),
+          )
+          .toList();
+    },
+    refresh: (profileId) =>
+        ref.read(libraryProvider.notifier).refreshSubscriptionById(profileId),
+    onError: (error) => ref
+        .read(diagnosticsLogProvider)
+        .add('subscription auto-update failed: $error'),
+  );
+  ref.listen<int>(
+    settingsProvider.select((settings) => settings.subscriptionUpdateHours),
+    (previous, next) {
+      if (previous != next) {
+        unawaited(scheduler.reschedule(Duration(hours: next)));
+      }
+    },
+  );
+  ref.onDispose(scheduler.stop);
+  unawaited(
+    scheduler.start(
+      Duration(hours: ref.read(settingsProvider).subscriptionUpdateHours),
+    ),
+  );
+  return scheduler;
 });
 
 final usageProvider = FutureProvider<List<UsageDay>>((ref) async {
@@ -370,14 +593,27 @@ class ProbeNotifier extends StateNotifier<Map<String, ProbeResult>> {
     final secure = _ref.read(secureStoreProvider);
     final payload = <Map<String, dynamic>>[];
     for (final node in nodes) {
-      payload.add(<String, dynamic>{
+      final stored = await secure.read(node.secretKey) ?? '';
+      final entry = <String, dynamic>{
         'id': node.id,
         'name': node.name,
         'protocol': node.protocol,
         'server': node.server,
         'port': node.port,
-        'raw': await secure.read(node.secretKey) ?? '',
-      });
+        'raw': stored,
+      };
+      if (stored.trimLeft().startsWith('{')) {
+        try {
+          final decoded = jsonDecode(stored);
+          if (decoded is Map) {
+            entry.addAll(decoded.map((k, v) => MapEntry('$k', v)));
+            entry['id'] = node.id;
+          }
+        } on FormatException {
+          // Keep the raw URI form.
+        }
+      }
+      payload.add(entry);
     }
     return _run(payload, kind);
   }
@@ -401,17 +637,14 @@ class ProbeNotifier extends StateNotifier<Map<String, ProbeResult>> {
     ProbeKind kind,
   ) async {
     try {
-      final results =
-          await _ref.read(coreBridgeProvider).probe(payload, kind);
+      final results = await _ref.read(coreBridgeProvider).probe(payload, kind);
       state = <String, ProbeResult>{
         ...state,
         for (final result in results) result.id: result,
       };
       return results;
     } on Object catch (e) {
-      _ref
-          .read(diagnosticsLogProvider)
-          .add('probe ${kind.name} failed: $e');
+      _ref.read(diagnosticsLogProvider).add('probe ${kind.name} failed: $e');
       final failed = payload
           .map(
             (node) => ProbeResult(id: '${node['id']}', error: '$e'),

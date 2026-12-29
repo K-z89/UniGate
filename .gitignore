@@ -16,3 +16,7 @@ coverage/
 .DS_Store
 
 **/ephemeral/
+app/android/app/src/main/res/mipmap-*/ic_launcher.png
+app/assets/tray_icon.png
+app/assets/tray_icon.ico
+app/windows/runner/resources/app_icon.ico

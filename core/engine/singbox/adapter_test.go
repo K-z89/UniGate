@@ -7,13 +7,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/Mrzinex/UniGate/core/configbuilder"
 	"github.com/Mrzinex/UniGate/core/parser"
@@ -226,4 +229,105 @@ func TestRealDelayThroughLocalSocks(t *testing.T) {
 		t.Fatalf("delay = %d", ms)
 	}
 	t.Logf("real delay via local socks: %dms", ms)
+}
+
+// TestTrafficTotalsCountRealBytes runs a real sing-box instance with a
+// mixed inbound and direct outbound, pushes an HTTP request through it,
+// and asserts the tracker counted real uplink/downlink bytes.
+func TestTrafficTotalsCountRealBytes(t *testing.T) {
+	payload := bytes.Repeat([]byte("unigate-traffic-"), 512) // 8192 bytes
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		w.Write(body)
+	}))
+	defer target.Close()
+
+	// Reserve a free port for the mixed inbound.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	config := fmt.Sprintf(`{
+		"log": {"level": "error", "timestamp": false},
+		"dns": {"servers": [{"type": "local", "tag": "dns-local"}], "final": "dns-local"},
+		"inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": %d}],
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"}
+	}`, mixedPort)
+	engine := New()
+	if _, _, ok := engine.TrafficTotals(); ok {
+		t.Fatal("totals should be unavailable before start")
+	}
+	if err := engine.Start(context.Background(), []byte(config)); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Stop()
+
+	proxyURL := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", mixedPort)}
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   15 * time.Second,
+	}
+	resp, err := client.Post(target.URL+"/echo", "application/octet-stream", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoed, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(echoed, payload) {
+		t.Fatalf("echo mismatch: got %d bytes want %d", len(echoed), len(payload))
+	}
+
+	up, down, ok := engine.TrafficTotals()
+	if !ok {
+		t.Fatal("totals should be available while running")
+	}
+	// Uplink carries the request (headers + 8192B body), downlink the
+	// response (headers + 8192B body). Both must exceed the payload.
+	if up < int64(len(payload)) || down < int64(len(payload)) {
+		t.Fatalf("counted up=%d down=%d, want both >= %d", up, down, len(payload))
+	}
+	t.Logf("counted uplink=%d downlink=%d for %dB echo", up, down, len(payload))
+
+	if err := engine.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := engine.TrafficTotals(); ok {
+		t.Fatal("totals should be unavailable after stop")
+	}
+}
+
+func TestWithAutoDetectInterface(t *testing.T) {
+	out, err := withAutoDetectInterface([]byte(`{"outbounds":[],"route":{"final":"direct"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(out, &config); err != nil {
+		t.Fatal(err)
+	}
+	route := config["route"].(map[string]any)
+	if route["auto_detect_interface"] != true || route["final"] != "direct" {
+		t.Fatalf("route: %v", route)
+	}
+	out, err = withAutoDetectInterface([]byte(`{"outbounds":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(out, &config); err != nil {
+		t.Fatal(err)
+	}
+	if config["route"].(map[string]any)["auto_detect_interface"] != true {
+		t.Fatalf("config: %v", config)
+	}
+	if _, err := withAutoDetectInterface([]byte(`not json`)); err == nil {
+		t.Fatal("invalid JSON should fail")
+	}
 }

@@ -10,11 +10,17 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 class UniGateVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentConfig: String = ""
+    private val coreExecutor = Executors.newSingleThreadExecutor()
+    private var statsPoller: ScheduledExecutorService? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -26,10 +32,12 @@ class UniGateVpnService : VpnService() {
             ACTION_SWITCH -> {
                 val tag = intent.getStringExtra(EXTRA_TAG)
                 if (tag != null) {
-                    try {
-                        CoreEngine.switchNode(tag)
-                    } catch (e: CoreUnavailableException) {
-                        updateNotification("Core unavailable")
+                    coreExecutor.execute {
+                        try {
+                            CoreEngine.switchNode(tag)
+                        } catch (e: CoreUnavailableException) {
+                            updateNotification("Core unavailable")
+                        }
                     }
                 }
                 return START_STICKY
@@ -68,15 +76,50 @@ class UniGateVpnService : VpnService() {
             updateNotification("VPN permission not granted")
             return
         }
-        try {
-            CoreEngine.startTun(fd, config)
-            updateNotification("Connected")
-        } catch (e: CoreUnavailableException) {
-            updateNotification("Core unavailable: ${e.code}")
+        // Engine start can block; keep it off the service main thread.
+        coreExecutor.execute {
+            try {
+                CoreEngine.startTun(fd, config) { protect(it.toInt()) }
+                updateNotification("Connected")
+                startStatsPolling()
+            } catch (e: CoreUnavailableException) {
+                updateNotification("Core unavailable: ${e.code}")
+            }
         }
     }
 
+    /** Protects an outbound socket from being routed into the tunnel. */
+    fun protectSocket(fd: Int): Boolean = protect(fd)
+
+    private fun startStatsPolling() {
+        stopStatsPolling()
+        val poller = Executors.newSingleThreadScheduledExecutor()
+        statsPoller = poller
+        poller.scheduleWithFixedDelay(
+            {
+                try {
+                    val stats = JSONObject(CoreEngine.stats())
+                    updateSpeed(
+                        stats.optLong("downlink_bps"),
+                        stats.optLong("uplink_bps")
+                    )
+                } catch (e: Exception) {
+                    // Stats are cosmetic; never tear the tunnel down for them.
+                }
+            },
+            2,
+            2,
+            TimeUnit.SECONDS
+        )
+    }
+
+    private fun stopStatsPolling() {
+        statsPoller?.shutdownNow()
+        statsPoller = null
+    }
+
     private fun stopTunnel() {
+        stopStatsPolling()
         try {
             CoreEngine.stop()
         } catch (e: CoreUnavailableException) {
@@ -96,6 +139,7 @@ class UniGateVpnService : VpnService() {
 
     override fun onDestroy() {
         stopTunnel()
+        coreExecutor.shutdown()
         super.onDestroy()
     }
 

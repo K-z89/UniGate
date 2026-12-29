@@ -15,10 +15,10 @@ account file is persisted `0600`.
 | `configbuilder/` | Compiles settings (manual/Auto-Pilot, routing rule-sets, WARP chain, Gaming Mode, split tunnel, TUN) into validated sing-box JSON |
 | `warp/` | Free WARP registration + WARP+ license import against `api.cloudflareclient.com/v0a2158` |
 | `probe/` | Concurrent TCP ping, gaming burst probe (RTT/jitter/loss), ranking, Real Delay interface |
-| `bridge/` | JSON-RPC-ish API: Start/Stop/SwitchNode/Reload/Status/Probe/Stats over an `Engine` interface |
-| `mobile/` | gomobile-friendly API (string JSON envelopes only) |
-| `engine/singbox/` | Real sing-box runtime adapter (build-tagged, see below) |
-| `cmd/unigate-core/` | CLI test mode + cgo `//export` FFI surface (tag `unigate_cshared`) |
+| `bridge/` | JSON-RPC-ish API: Start/StartTun/Stop/SwitchNode/Reload/Status/Probe/Stats over an `Engine` interface; folds engine traffic totals into session counters/rates |
+| `mobile/` | gomobile API (`com.unigate.mobile.Mobile`): string JSON envelopes, TUN-fd start, socket-protector callback — see `mobile/README.md` |
+| `engine/singbox/` | Real sing-box runtime adapter (build-tagged, see below): Start/StartTun/Stop, selector SwitchNode, traffic counting, Real Delay |
+| `cmd/unigate-core/` | CLI test mode + cgo `//export` FFI surface (tag `unigate_cshared`) — see `cmd/unigate-core/README.md` |
 
 ## sing-box integration status
 
@@ -36,12 +36,34 @@ go build -tags "with_singbox with_quic with_wireguard with_utls" ./...
   endpoint. `with_utls` — REALITY/uTLS fingerprints.
 
 The default build (no tags) passes `go vet ./...` and `go test -race ./...`
-without compiling sing-box; Start/SwitchNode then return a structured
-`engine_unavailable` error and Real Delay returns `real_delay_unavailable`.
-Parsing, config building, TCP/gaming probing and WARP registration all work
-in the default build.
+without compiling sing-box; Start/StartTun/SwitchNode then return a
+structured `engine_unavailable` error, Stats reports
+`"available":false` with zero counters, and Real Delay returns
+`real_delay_unavailable`. Parsing, config building, TCP/gaming probing
+and WARP registration all work in the default build.
 
 Note: sing-box v1.14 requires Go >= 1.26, so `go.mod` declares `go 1.26.0`.
+
+### Traffic stats
+
+The adapter registers sing-box's `trafficcontrol.Manager` as a router
+connection tracker before starting each instance, so every routed TCP
+connection, UDP packet connection and TUN flow is counted (uplink =
+bytes read from local apps, downlink = bytes written back). The bridge
+folds instance totals into session counters (reset on each start,
+retained after stop, restart-safe) and computes per-second rates
+between consecutive Stats calls — poll ~1 s. Verified by an integration
+test that pushes a real HTTP echo through a mixed inbound and asserts
+counted bytes (`engine/singbox/adapter_test.go`).
+
+### Android TUN
+
+`mobile.StartTun(fd, payload)` runs sing-box on the app's VpnService fd
+(duplicated by the core) via a minimal `adapter.PlatformInterface`;
+`mobile.SetSocketProtector` wires `VpnService.protect` into sing-box's
+auto-detect-interface dial control. Routes/per-app rules belong to
+`VpnService.Builder`. Full contract: `mobile/README.md`. On desktop,
+sing-box creates the TUN itself (Windows Wintun / Linux / macOS utun).
 
 ### WireGuard endpoint vs outbound
 
@@ -58,17 +80,21 @@ sing-box's own option parser in `engine/singbox/adapter_test.go`.
 # default (no engine): parse/build/probe/warp + CLI
 go build ./...
 
-# desktop c-shared library with real engine (Windows: .dll, macOS: .dylib)
-go build -buildmode=c-shared \
-  -tags "unigate_cshared unigate_desktop with_singbox with_quic with_wireguard with_utls" \
-  -o libunigate.so ./cmd/unigate-core
+# Android AAR -> app/android/app/libs/unigate.aar (SDK/NDK/JDK required)
+../scripts/build_android_core.sh
 
-# mobile (gomobile): Android .aar / Apple .xcframework
-gomobile bind -tags "with_singbox with_quic with_wireguard with_utls" \
-  -target=android -o unigate.aar ./mobile
+# Windows DLL -> app/windows/unigate_core.dll (Go + MinGW-w64 gcc)
+..\scripts\build_windows_core.ps1
+
+# native c-shared / CLI / cross-compile helper
+../scripts/build-core.sh [cli|shared|android|ios]
 ```
 
-Helper scripts live in `scripts/` at the repository root.
+Manual equivalents are documented in `mobile/README.md` (gomobile) and
+`cmd/unigate-core/README.md` (c-shared, exact C signatures). Note: on
+machines with a small `/tmp` (containers), export `TMPDIR` to a roomy
+directory before c-shared/AAR builds — sing-box compilation needs more
+than a few hundred MB of build scratch space.
 
 ## CLI test mode
 
@@ -79,11 +105,8 @@ go run ./cmd/unigate-core build settings.json
 go run ./cmd/unigate-core probe 'socks://127.0.0.1:1080'
 ```
 
-## Known gaps (Phase 1)
+## Known gaps
 
-- **Traffic stats**: bridge counters/rates are implemented and tested, but
-  the sing-box adapter does not yet feed them (needs a connection tracker /
-  clash-API hookup). Stats report zeros while running until wired.
 - **XHTTP transport**: sing-box has no XHTTP transport (Xray-only). The
   parser accepts xhttp/splithttp URIs; the builder emits a
   `transport_unsupported` warning and generates the node without transport.
@@ -92,8 +115,12 @@ go run ./cmd/unigate-core probe 'socks://127.0.0.1:1080'
 - **Provider rule-set URLs** (geosite-ir/geoip-ir/geoip-private/ads) point at
   SagerNet's sing-geosite/sing-geoip rule-set branches; `download_detour`
   is used (deprecated upstream in favour of http_client, still accepted).
-- **Android TUN**: config emits `include_package`/`exclude_package` and
-  `stack: gvisor` for `platform: android`; the VpnService fd handoff is the
-  app's job (Phase 2).
+- **Android platform extras**: no default-interface monitor feed from
+  ConnectivityManager, no connection-owner/package lookup, no Wi-Fi state
+  (all return unsupported/false in the platform interface). Interface
+  changes rely on sing-box's netlink monitor; per-app split tunnel is
+  enforced by `VpnService.Builder`, not by sing-box package rules.
+- **TUN reload**: `Reload` after `StartTun` returns
+  `tun_reload_unsupported`; stop and start again with a fresh fd.
 - MTProto proxies are parsed/stored separately and not part of traffic
   routing (handed to Telegram clients).

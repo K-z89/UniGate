@@ -143,3 +143,154 @@ func TestBridgeStartAutoDetect(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// fakeTrafficEngine is a fakeEngine that also reports traffic totals and
+// accepts TUN starts, mimicking the sing-box adapter.
+type fakeTrafficEngine struct {
+	fakeEngine
+	up, down  int64
+	running   bool
+	tunFd     int
+	protector SocketProtector
+}
+
+func (f *fakeTrafficEngine) Start(ctx context.Context, config []byte) error {
+	f.running = true
+	f.up, f.down = 0, 0
+	return f.fakeEngine.Start(ctx, config)
+}
+
+func (f *fakeTrafficEngine) StartTun(ctx context.Context, fd int, config []byte) error {
+	f.tunFd = fd
+	return f.Start(ctx, config)
+}
+
+func (f *fakeTrafficEngine) Stop() error {
+	f.running = false
+	return f.fakeEngine.Stop()
+}
+
+func (f *fakeTrafficEngine) TrafficTotals() (int64, int64, bool) {
+	return f.up, f.down, f.running
+}
+
+func (f *fakeTrafficEngine) SetSocketProtector(p SocketProtector) { f.protector = p }
+
+func TestBridgeStatsFoldsEngineTraffic(t *testing.T) {
+	engine := &fakeTrafficEngine{}
+	b := New(engine)
+	now := time.Unix(3000, 0)
+	b.now = func() time.Time { return now }
+
+	if stats := b.Stats(); stats.Available || stats.UplinkBytes != 0 {
+		t.Fatalf("pre-start stats: %+v", stats)
+	}
+	if err := b.StartWithSettings(context.Background(), testSettings()); err != nil {
+		t.Fatal(err)
+	}
+	engine.up, engine.down = 1000, 4000
+	now = now.Add(2 * time.Second)
+	stats := b.Stats()
+	if !stats.Available || stats.UplinkBytes != 1000 || stats.DownlinkBytes != 4000 ||
+		stats.UplinkBps != 500 || stats.DownlinkBps != 2000 {
+		t.Fatalf("stats after traffic: %+v", stats)
+	}
+	// More traffic folds as delta only.
+	engine.up, engine.down = 1500, 4000
+	now = now.Add(time.Second)
+	stats = b.Stats()
+	if stats.UplinkBytes != 1500 || stats.UplinkBps != 500 || stats.DownlinkBps != 0 {
+		t.Fatalf("delta stats: %+v", stats)
+	}
+	// Stop folds final totals; session survives after stop.
+	engine.up, engine.down = 2000, 9000
+	if err := b.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	stats = b.Stats()
+	if !stats.Available || stats.UplinkBytes != 2000 || stats.DownlinkBytes != 9000 {
+		t.Fatalf("post-stop stats: %+v", stats)
+	}
+	// Restart resets the session (engine totals restart from zero).
+	if err := b.StartWithSettings(context.Background(), testSettings()); err != nil {
+		t.Fatal(err)
+	}
+	stats = b.Stats()
+	if stats.UplinkBytes != 0 || stats.DownlinkBytes != 0 {
+		t.Fatalf("stats not reset on start: %+v", stats)
+	}
+	engine.up, engine.down = 300, 700
+	stats = b.Stats()
+	if stats.UplinkBytes != 300 || stats.DownlinkBytes != 700 {
+		t.Fatalf("new session stats: %+v", stats)
+	}
+	if err := b.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCounterDelta(t *testing.T) {
+	cases := []struct{ prev, current, want int64 }{
+		{0, 0, 0}, {0, 100, 100}, {100, 100, 0}, {100, 250, 150},
+		{100, 30, 30}, // engine restarted
+	}
+	for _, c := range cases {
+		if got := counterDelta(c.prev, c.current); got != c.want {
+			t.Fatalf("counterDelta(%d,%d)=%d want %d", c.prev, c.current, got, c.want)
+		}
+	}
+}
+
+func TestBridgeStartTunAndReloadGuard(t *testing.T) {
+	engine := &fakeTrafficEngine{}
+	b := New(engine)
+	settingsJSON := []byte(`{"mode":"manual","platform":"android","nodes":[{"name":"S","protocol":"socks","server":"127.0.0.1","port":1080}]}`)
+	if err := b.StartTun(context.Background(), -1, settingsJSON); err == nil {
+		t.Fatal("negative fd should fail")
+	}
+	if err := b.StartTun(context.Background(), 42, settingsJSON); err != nil {
+		t.Fatal(err)
+	}
+	if engine.tunFd != 42 || !b.Status().Running {
+		t.Fatalf("tun start: fd=%d status=%+v", engine.tunFd, b.Status())
+	}
+	err := b.Reload(context.Background())
+	var berr *Error
+	if !errors.As(err, &berr) || berr.Code != "tun_reload_unsupported" {
+		t.Fatalf("reload after tun: %v", err)
+	}
+	if !b.Status().Running {
+		t.Fatal("failed reload must not stop the engine")
+	}
+	if err := b.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	// Plain fakeEngine has no TUN support.
+	b2 := New(&fakeEngine{})
+	err = b2.StartTun(context.Background(), 3, settingsJSON)
+	if !errors.As(err, &berr) || berr.Code != "tun_unsupported" {
+		t.Fatalf("tun unsupported: %v", err)
+	}
+	// No engine linked at all.
+	b3 := New(nil)
+	err = b3.StartTun(context.Background(), 3, settingsJSON)
+	if !errors.As(err, &berr) || berr.Code != "engine_unavailable" {
+		t.Fatalf("tun without engine: %v", err)
+	}
+}
+
+func TestBridgeSocketProtectorForwarding(t *testing.T) {
+	engine := &fakeTrafficEngine{}
+	b := New(nil)
+	called := false
+	b.SetSocketProtector(func(fd int) bool { called = fd == 7; return true })
+	// Protector registered before the engine is linked is applied on swap.
+	b.SetEngine(engine)
+	if engine.protector == nil || !engine.protector(7) || !called {
+		t.Fatal("protector not forwarded to engine")
+	}
+	b.SetSocketProtector(nil)
+	if engine.protector != nil {
+		t.Fatal("protector not cleared")
+	}
+}

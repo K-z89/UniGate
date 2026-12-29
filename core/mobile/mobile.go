@@ -92,6 +92,60 @@ func Start(payloadJSON string) string {
 	return ok(core.Status())
 }
 
+// Version returns the core version and whether the sing-box engine is
+// linked into this build.
+func Version() string {
+	status := core.Status()
+	return ok(map[string]any{
+		"version":      bridge.Version,
+		"engine_ready": status.EngineReady,
+	})
+}
+
+// SocketProtector is implemented by the Android app (VpnService.protect)
+// so outbound sockets bypass the VPN tunnel. gomobile binds it as the
+// Java interface com.unigate.mobile.SocketProtector with method
+// boolean protect(long fd).
+type SocketProtector interface {
+	Protect(fd int64) bool
+}
+
+// SetSocketProtector registers the platform socket protector. Call before
+// StartTun. Without it, the app must exclude its own package from the
+// VPN or outbound traffic loops back into the tunnel.
+func SetSocketProtector(protector SocketProtector) string {
+	if protector == nil {
+		core.SetSocketProtector(nil)
+		return ok(map[string]any{"protector": false})
+	}
+	core.SetSocketProtector(func(fd int) bool {
+		return protector.Protect(int64(fd))
+	})
+	return ok(map[string]any{"protector": true})
+}
+
+// ClearSocketProtector removes the registered socket protector.
+func ClearSocketProtector() string {
+	core.SetSocketProtector(nil)
+	return ok(map[string]any{"protector": false})
+}
+
+// StartTun starts the engine on a caller-supplied TUN fd (Android
+// VpnService). payloadJSON is settings JSON or a raw sing-box config
+// containing a tun inbound, exactly like Start. The core duplicates fd;
+// the caller may close its copy after StartTun returns.
+func StartTun(fd int64, payloadJSON string) string {
+	if payloadJSON == "" {
+		return fail(errEmpty)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := core.StartTun(ctx, int(fd), []byte(payloadJSON)); err != nil {
+		return fail(err)
+	}
+	return ok(core.Status())
+}
+
 // Stop stops the engine.
 func Stop() string {
 	if err := core.Stop(); err != nil {
@@ -178,7 +232,7 @@ func BuildConfigJSON(settingsJSON string) string {
 }
 
 // RegisterWarpJSON registers a free WARP account and persists it to
-// accountPath (0600). Returns the account JSON (contains secrets — the app
+// accountPath (0600). Returns the account JSON (contains secrets; the app
 // must store it in its private storage and never log it).
 func RegisterWarpJSON(accountPath string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)

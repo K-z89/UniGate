@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'core/providers.dart';
+import 'platform/app_tray.dart';
 import 'features/home/home_screen.dart';
 import 'features/profiles/profiles_screen.dart';
 import 'features/settings/settings_screen.dart';
@@ -17,7 +18,69 @@ void main() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   }
-  runApp(const ProviderScope(child: UniGateApp()));
+  final container = ProviderContainer();
+  if (Platform.isWindows) {
+    _initTray(container);
+  }
+  runApp(
+    UncontrolledProviderScope(container: container, child: const UniGateApp()),
+  );
+}
+
+AppTray? _tray;
+
+void _initTray(ProviderContainer container) {
+  final tray = AppTray(
+    onToggleConnection: () async {
+      final connection = container.read(connectionProvider);
+      if (connection.running) {
+        await container.read(connectionProvider.notifier).disconnect();
+      } else {
+        final settings = container.read(settingsProvider);
+        final library = container.read(libraryProvider);
+        final node = library.nodeById(settings.activeNodeId) ??
+            (library.nodes.isEmpty ? null : library.nodes.first);
+        if (node != null) {
+          await container.read(connectionProvider.notifier).connect(node);
+        }
+      }
+      _syncTray(container);
+    },
+    onQuit: () async {
+      await container.read(connectionProvider.notifier).disconnect();
+      await _tray?.hide();
+      exit(0);
+    },
+  );
+  _tray = tray;
+  container.listen(connectionProvider, (_, __) {
+    _syncTray(container);
+  });
+  _syncTray(container);
+}
+
+void _syncTray(ProviderContainer container) {
+  final tray = _tray;
+  if (tray == null) return;
+  final settings = container.read(settingsProvider);
+  final connection = container.read(connectionProvider);
+  final strings = AppStrings(Locale(settings.localeCode));
+  final toggleLabel = connection.running ? strings.disconnect : strings.connect;
+  final tooltip =
+      'UniGate - ${connection.running ? strings.connected : strings.disconnected}';
+  if (tray.isVisible) {
+    tray.update(
+      toggleLabel: toggleLabel,
+      quitLabel: strings.quit,
+      tooltip: tooltip,
+    );
+  } else {
+    tray.show(
+      toggleLabel: toggleLabel,
+      quitLabel: strings.quit,
+      tooltip: tooltip,
+    );
+  }
 }
 
 class UniGateApp extends ConsumerWidget {
@@ -63,18 +126,20 @@ class UniGateApp extends ConsumerWidget {
   }
 }
 
-class AppShell extends StatefulWidget {
+class AppShell extends ConsumerStatefulWidget {
   const AppShell({super.key});
 
   @override
-  State<AppShell> createState() => _AppShellState();
+  ConsumerState<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends State<AppShell> {
+class _AppShellState extends ConsumerState<AppShell> {
   int _index = 0;
 
   @override
   Widget build(BuildContext context) {
+    // Keep the subscription auto-update scheduler alive for the session.
+    ref.watch(subscriptionSchedulerProvider);
     final strings = AppStrings.of(context);
     return Scaffold(
       body: IndexedStack(

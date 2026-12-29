@@ -46,11 +46,12 @@ class SubscriptionInfo {
       total: asInt(json['total']),
       expire: asInt(json['expire']),
       title: json['title'] as String?,
-      updateIntervalHours: json['updateInterval'] == null
-          ? null
-          : asInt(json['updateInterval']),
-      supportUrl: json['supportUrl'] as String?,
-      webPageUrl: json['webPageUrl'] as String?,
+      updateIntervalHours:
+          (json['updateInterval'] ?? json['update_interval_hours']) == null
+              ? null
+              : asInt(json['updateInterval'] ?? json['update_interval_hours']),
+      supportUrl: (json['supportUrl'] ?? json['support_url']) as String?,
+      webPageUrl: (json['webPageUrl'] ?? json['web_page_url']) as String?,
     );
   }
 
@@ -74,6 +75,7 @@ class Profile {
     this.subscriptionSecretKey,
     this.subscription,
     required this.createdAtMs,
+    this.updatedAtMs = 0,
   });
 
   final String id;
@@ -82,6 +84,30 @@ class Profile {
   final String? subscriptionSecretKey;
   final SubscriptionInfo? subscription;
   final int createdAtMs;
+
+  /// Last successful subscription refresh (epoch ms); 0 means never, in
+  /// which case [createdAtMs] is the scheduling baseline.
+  final int updatedAtMs;
+
+  bool get isSubscription => subscriptionSecretKey != null;
+
+  int get lastUpdatedMs => updatedAtMs > 0 ? updatedAtMs : createdAtMs;
+
+  Profile copyWith({
+    String? title,
+    SubscriptionInfo? subscription,
+    int? updatedAtMs,
+  }) {
+    return Profile(
+      id: id,
+      title: title ?? this.title,
+      sourceType: sourceType,
+      subscriptionSecretKey: subscriptionSecretKey,
+      subscription: subscription ?? this.subscription,
+      createdAtMs: createdAtMs,
+      updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+    );
+  }
 }
 
 class NodeProfile {
@@ -229,7 +255,8 @@ class AppSettings {
       gameAppsOnly: gameAppsOnly ?? this.gameAppsOnly,
       subscriptionUpdateHours:
           subscriptionUpdateHours ?? this.subscriptionUpdateHours,
-      activeNodeId: clearActiveNode ? null : (activeNodeId ?? this.activeNodeId),
+      activeNodeId:
+          clearActiveNode ? null : (activeNodeId ?? this.activeNodeId),
       activeProfileId: activeProfileId ?? this.activeProfileId,
     );
   }
@@ -257,9 +284,8 @@ class AppSettings {
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
-    List<String> asList(Object? v) => v is List
-        ? v.map((e) => '$e').toList()
-        : const <String>[];
+    List<String> asList(Object? v) =>
+        v is List ? v.map((e) => '$e').toList() : const <String>[];
     return AppSettings(
       localeCode: json['localeCode'] as String? ?? 'en',
       themeMode: json['themeMode'] as String? ?? 'system',

@@ -40,9 +40,8 @@ TrafficSummary aggregateTraffic(
   var totalDown = sessionDownBytes;
   for (final row in rows) {
     final existing = byDay[row.day];
-    byDay[row.day] = existing == null
-        ? row
-        : existing.plus(row.upBytes, row.downBytes);
+    byDay[row.day] =
+        existing == null ? row : existing.plus(row.upBytes, row.downBytes);
     totalUp += row.upBytes;
     totalDown += row.downBytes;
   }
@@ -93,4 +92,91 @@ String formatDuration(Duration duration) {
   final m = (duration.inMinutes % 60).toString().padLeft(2, '0');
   final s = (duration.inSeconds % 60).toString().padLeft(2, '0');
   return '$h:$m:$s';
+}
+
+/// Tracks one connection session's cumulative core counters and flushes the
+/// unflushed delta into `usage_daily` exactly once per byte.
+///
+/// The core reports cumulative uplink/downlink bytes for the running engine
+/// (reset on each start). [observe] records the latest totals; [flush]
+/// writes only the delta since the previous flush and advances the baseline,
+/// so a second flush (double disconnect, disconnect after an error path,
+/// app-shell teardown racing the button) writes nothing. If the counters
+/// move backwards the engine must have restarted, so the current totals are
+/// treated as a fresh session's bytes rather than a negative delta.
+class SessionTrafficTracker {
+  bool _active = false;
+  int _observedUp = 0;
+  int _observedDown = 0;
+  int _flushedUp = 0;
+  int _flushedDown = 0;
+
+  bool get isActive => _active;
+  int get observedUpBytes => _observedUp;
+  int get observedDownBytes => _observedDown;
+  int get flushedUpBytes => _flushedUp;
+  int get flushedDownBytes => _flushedDown;
+
+  /// Bytes seen this session that are not yet in `usage_daily`. This is the
+  /// amount the UI should add on top of stored rows; after [flush] it is 0,
+  /// which prevents double-counting flushed bytes.
+  int get pendingUpBytes => _delta(_observedUp, _flushedUp);
+  int get pendingDownBytes => _delta(_observedDown, _flushedDown);
+
+  static int _delta(int observed, int flushed) =>
+      observed >= flushed ? observed - flushed : observed;
+
+  /// Starts tracking a new session. Any pending bytes from a previous
+  /// session must have been flushed by the caller first; beginning resets
+  /// the baselines so stale counters are never attributed to the new
+  /// session.
+  void begin() {
+    _active = true;
+    _observedUp = 0;
+    _observedDown = 0;
+    _flushedUp = 0;
+    _flushedDown = 0;
+  }
+
+  void observe(int upTotalBytes, int downTotalBytes) {
+    if (!_active) return;
+    // A counter moving backwards means the engine restarted and reset its
+    // totals: the already-flushed baseline no longer applies to the new
+    // totals, and pending becomes the new session's bytes so far.
+    if (upTotalBytes < _observedUp) _flushedUp = 0;
+    if (downTotalBytes < _observedDown) _flushedDown = 0;
+    _observedUp = upTotalBytes;
+    _observedDown = downTotalBytes;
+  }
+
+  /// Flushes pending bytes for [day] through [sink] (normally
+  /// `AppDatabase.addUsage`). Returns the flushed amounts; a repeat call
+  /// with no new observations returns zeros and does not call [sink].
+  /// The baseline only advances after [sink] succeeds, so a failed write
+  /// can be retried without losing or duplicating bytes.
+  Future<({int upBytes, int downBytes})> flush(
+    String day,
+    Future<void> Function(String day, int upBytes, int downBytes) sink,
+  ) async {
+    final up = pendingUpBytes;
+    final down = pendingDownBytes;
+    if (up == 0 && down == 0) {
+      return (upBytes: 0, downBytes: 0);
+    }
+    await sink(day, up, down);
+    _flushedUp = _observedUp;
+    _flushedDown = _observedDown;
+    return (upBytes: up, downBytes: down);
+  }
+
+  /// Ends the session after flushing. Pending bytes that could not be
+  /// flushed are dropped from the tracker (the caller logs the failure);
+  /// they are never carried into the next session.
+  void end() {
+    _active = false;
+    _observedUp = 0;
+    _observedDown = 0;
+    _flushedUp = 0;
+    _flushedDown = 0;
+  }
 }

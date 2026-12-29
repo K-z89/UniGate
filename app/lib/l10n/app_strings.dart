@@ -127,6 +127,7 @@ class AppStrings {
   String get ms => _t('ms');
   String get support => _t('support');
   String get website => _t('website');
+  String get quit => _t('quit');
 
   static const _en = <String, String>{
     'appTitle': 'UniGate',
@@ -233,6 +234,7 @@ class AppStrings {
     'ms': 'ms',
     'support': 'Support',
     'website': 'Website',
+    'quit': 'Quit',
   };
 
   static const _fa = <String, String>{
@@ -340,6 +342,7 @@ class AppStrings {
     'ms': 'میلی‌ثانیه',
     'support': 'پشتیبانی',
     'website': 'وب‌سایت',
+    'quit': 'خروج',
   };
 }
 
