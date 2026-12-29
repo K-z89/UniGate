@@ -1,42 +1,54 @@
 # windows
 
-Windows TUN / Wintun integration. The C++ runner is not generated yet and
-cannot be verified in the current environment; this file is the exact
-integration checklist. Dart-side stubs live in
-`lib/platform/windows_system_proxy.dart` and
-`lib/platform/tray_placeholder.dart`.
+Windows runner (generated with `flutter create --platforms=windows
+--org com.unigate`) plus the desktop core link. Not yet built on a real
+Windows machine in this environment; the release workflow builds it on
+`windows-latest`.
 
-## Integration steps
+## Core link
 
-1. Generate the runner from `app/`:
-   `flutter create --platforms=windows --org com.unigate --project-name unigate .`
-   This creates `windows/CMakeLists.txt`, `windows/runner/`, etc.
-2. Build the Go core DLL: `../scripts/build_windows_core.ps1`
-   (assumes the Go package is `core/mobile`). It writes
-   `windows/unigate_core.dll` + `unigate_core.h` via
-   `go build -buildmode=c-shared`.
-3. Ship the DLL next to `unigate.exe`: add to `windows/CMakeLists.txt`
-   an install rule, e.g.
-   `install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/unigate_core.dll" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}")`
-   or copy it in the release packaging step. `FfiCoreBridge`
-   (`lib/core/core_bridge.dart`) loads `unigate_core.dll` by name and
-   returns a structured `dll_missing` error when absent.
-4. Bind FFI symbols in `FfiCoreBridge`: the c-shared exports should mirror
-   the bridge contract — `ParseImport`, `BuildConfig`, `Start`, `Stop`,
-   `SwitchNode`, `Status`, `Probe`, `Stats`, `RegisterWarp` — taking and
-   returning JSON `char*` (free with an exported `FreeString`). Until this
-   is wired, a present DLL yields a structured `ffi_not_bound` error.
-5. TUN mode: core opens Wintun (`wintun.dll` shipped alongside, admin
-   rights required); no Dart changes needed beyond FFI binding.
-6. System-proxy fallback (no admin): implement
-   `WindowsSystemProxy` by writing
-   `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-   (`ProxyEnable`, `ProxyServer`, `ProxyOverride`) and broadcasting
-   `WM_SETTINGCHANGE` / `InternetSetOption`. Restore previous values on
-   stop and on crash-recovery at startup.
-7. Tray: implement `TrayPlaceholder` with a native tray icon in the C++
-   runner (Shell_NotifyIcon) or a plugin; menu = Connect/Disconnect,
-   Quick Switch, Quit. Keep the Dart API surface as-is.
-8. SQLite on Windows uses `sqflite_common_ffi` (initialized in
-   `lib/main.dart`); secure storage uses Windows Credential Manager via
-   `flutter_secure_storage`.
+`FfiCoreBridge` (`lib/core/core_bridge.dart`) binds the Go c-shared
+exports from `core/cmd/unigate-core/exports.go` via `dart:ffi`:
+`UniGateStart`, `UniGateStop`, `UniGateSwitchNode`, `UniGateReload`
+(unused by the app today), `UniGateStatusJSON`, `UniGateStatsJSON`,
+`UniGateProbeJSON`, `UniGateParseImportJSON`, `UniGateBuildConfigJSON`,
+`UniGateRegisterWarpJSON`, `UniGateImportWarpLicenseJSON`, and
+`UniGateFree`. Each returns a heap-allocated JSON-envelope C string that
+the bridge copies and frees with `UniGateFree`.
+
+Library lookup: explicit path, then next to the executable
+(`unigate.dll`, then `unigate_core.dll`), then the bare name via the OS
+loader. Missing library → structured `dll_missing`; missing exports →
+`core_unavailable` with rebuild instructions.
+
+Build the DLL with `scripts/build_windows_core.ps1` (MinGW gcc,
+`CGO_ENABLED=1`, tags `unigate_cshared unigate_desktop with_singbox
+with_quic with_wireguard with_utls`) into `windows/unigate.dll`.
+`windows/CMakeLists.txt` installs it next to `unigate.exe` in the bundle
+when present and warns at configure time when absent. The portable
+release zip is the whole `build/windows/x64/runner/Release` folder.
+
+## Platform features
+
+- **System tray** (`lib/platform/app_tray.dart`, tray_manager 0.5.x):
+  icon + tooltip + Connect/Disconnect and Quit menu, labels from the
+  active EN/FA strings, state synced from the connection provider.
+  0.9.x is deliberately not used: its build hook needs GTK/X11 dev
+  packages on Linux and breaks `flutter test` there.
+- **System-proxy fallback** (`lib/platform/windows_system_proxy.dart`):
+  real WinINET registry writes (`HKCU\...\Internet Settings`
+  `ProxyEnable`/`ProxyServer`/`ProxyOverride`) via advapi32 FFI, with
+  previous values snapshotted and restored on disable, plus
+  `InternetSetOption` refresh and a `WM_SETTINGCHANGE` broadcast.
+  Implemented and unit-guarded to Windows, but not yet wired into the
+  connect flow as an automatic TUN fallback.
+- SQLite uses `sqflite_common_ffi`; secure storage uses Windows
+  Credential Manager via `flutter_secure_storage`.
+
+## Remaining gaps
+
+- TUN mode depends on the core opening Wintun (admin rights); untested
+  on real Windows, as are tray and proxy behaviour.
+- FFI calls are synchronous on the calling isolate; long probe/fetch
+  calls can block the UI briefly.
+- No installer yet — releases ship a portable zip.

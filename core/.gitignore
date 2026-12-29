@@ -1,0 +1,11 @@
+# Build artifacts (scripts/build-core.sh, gomobile, c-shared)
+/unigate-core
+/unigate-core.exe
+/libunigate_core.so
+/libunigate_core.dylib
+/unigate_core.dll
+/libunigate_core.h
+/unigate_core.h
+/unigate.aar
+/Unigate.xcframework/
+cache.db

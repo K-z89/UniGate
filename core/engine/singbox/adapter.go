@@ -10,10 +10,14 @@ import (
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 
+	"github.com/Mrzinex/UniGate/core/bridge"
 	"github.com/Mrzinex/UniGate/core/configbuilder"
 	"github.com/Mrzinex/UniGate/core/parser"
 )
@@ -21,10 +25,45 @@ import (
 func init() { Available = true }
 
 // Engine is a bridge.Engine backed by a real sing-box instance. It also
-// implements probe.RealDelayer via ephemeral single-outbound instances.
+// implements probe.RealDelayer via ephemeral single-outbound instances,
+// bridge.TrafficSource via sing-box's trafficcontrol manager, and
+// bridge.TunEngine on Android/Linux (caller-supplied TUN fd).
 type Engine struct {
-	mu       sync.Mutex
-	instance *box.Box
+	mu        sync.Mutex
+	instance  *box.Box
+	traffic   *trafficcontrol.Manager
+	protector bridge.SocketProtector
+}
+
+var (
+	_ bridge.Engine        = (*Engine)(nil)
+	_ bridge.TunEngine     = (*Engine)(nil)
+	_ bridge.TrafficSource = (*Engine)(nil)
+)
+
+// SetSocketProtector registers the platform socket protector used to keep
+// outbound sockets out of the VPN tunnel (Android VpnService.protect).
+// Call before Start/StartTun; nil clears it.
+func (e *Engine) SetSocketProtector(protector bridge.SocketProtector) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.protector = protector
+}
+
+// TrafficTotals returns real counted bytes for the running instance:
+// uplink is bytes read from local apps (upload), downlink is bytes
+// written back to them, as counted by sing-box's connection tracker on
+// every routed TCP connection, UDP packet connection and TUN flow.
+// ok is false when no instance is running.
+func (e *Engine) TrafficTotals() (uplink, downlink int64, ok bool) {
+	e.mu.Lock()
+	traffic := e.traffic
+	e.mu.Unlock()
+	if traffic == nil {
+		return 0, 0, false
+	}
+	uplink, downlink = traffic.Total()
+	return uplink, downlink, true
 }
 
 // New creates a sing-box engine.
@@ -47,13 +86,21 @@ func parseOptions(configJSON []byte) (option.Options, error) {
 }
 
 func newInstance(configJSON []byte) (*box.Box, error) {
+	return newInstanceWithPlatform(configJSON, nil)
+}
+
+func newInstanceWithPlatform(configJSON []byte, platform adapter.PlatformInterface) (*box.Box, error) {
 	options, err := parseOptions(configJSON)
 	if err != nil {
 		return nil, err
 	}
+	ctx := include.Context(context.Background())
+	if platform != nil {
+		ctx = service.ContextWith[adapter.PlatformInterface](ctx, platform)
+	}
 	instance, err := box.New(box.Options{
 		Options: options,
-		Context: include.Context(context.Background()),
+		Context: ctx,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating sing-box instance: %w", err)
@@ -61,22 +108,61 @@ func newInstance(configJSON []byte) (*box.Box, error) {
 	return instance, nil
 }
 
-// Start creates and starts a sing-box instance from configJSON.
+// Start creates and starts a sing-box instance from configJSON. A TUN
+// inbound in the config is opened by sing-box itself (desktop); on
+// Android use StartTun with the VpnService fd instead.
 func (e *Engine) Start(_ context.Context, configJSON []byte) error {
+	return e.start(configJSON, nil)
+}
+
+// StartTun starts sing-box on a caller-supplied TUN fd (Android
+// VpnService.establish()). The config must contain a tun inbound; its
+// address/MTU/stack settings are used, while routes and per-app rules
+// are whatever the app configured on the VpnService.Builder (sing-box
+// cannot change them). The fd is duplicated, so the caller may close
+// its copy after StartTun returns. Supported on Android and Linux.
+func (e *Engine) StartTun(_ context.Context, fd int, configJSON []byte) error {
+	e.mu.Lock()
+	protector := e.protector
+	e.mu.Unlock()
+	platform, err := newTunPlatform(fd, protector)
+	if err != nil {
+		return err
+	}
+	if protector != nil {
+		// The protector is invoked through sing-box's
+		// auto-detect-interface dial control; make sure it is on
+		// regardless of what the config builder emitted.
+		configJSON, err = withAutoDetectInterface(configJSON)
+		if err != nil {
+			return err
+		}
+	}
+	return e.start(configJSON, platform)
+}
+
+func (e *Engine) start(configJSON []byte, platform adapter.PlatformInterface) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.instance != nil {
 		return fmt.Errorf("sing-box engine already running")
 	}
-	instance, err := newInstance(configJSON)
+	instance, err := newInstanceWithPlatform(configJSON, platform)
 	if err != nil {
 		return err
 	}
+	// Count real traffic: the router wraps every routed connection,
+	// packet connection and TUN flow with this tracker. The manager's
+	// lifecycle Start only wires event subscribers, which we do not use;
+	// Total() works without it and events are dropped non-blockingly.
+	traffic := trafficcontrol.NewManager()
+	instance.Router().AppendTracker(traffic)
 	if err := instance.Start(); err != nil {
 		instance.Close()
 		return fmt.Errorf("starting sing-box: %w", err)
 	}
 	e.instance = instance
+	e.traffic = traffic
 	return nil
 }
 
@@ -89,6 +175,7 @@ func (e *Engine) Stop() error {
 	}
 	err := e.instance.Close()
 	e.instance = nil
+	e.traffic = nil
 	return err
 }
 
@@ -172,4 +259,20 @@ func ephemeralConfig(node parser.Node) ([]byte, string, error) {
 	}
 	raw, err := json.Marshal(config)
 	return raw, tag, err
+}
+
+// withAutoDetectInterface returns configJSON with
+// route.auto_detect_interface forced to true.
+func withAutoDetectInterface(configJSON []byte) ([]byte, error) {
+	var config map[string]any
+	if err := json.Unmarshal(configJSON, &config); err != nil {
+		return nil, fmt.Errorf("parsing config for tun start: %w", err)
+	}
+	route, _ := config["route"].(map[string]any)
+	if route == nil {
+		route = map[string]any{}
+		config["route"] = route
+	}
+	route["auto_detect_interface"] = true
+	return json.Marshal(config)
 }

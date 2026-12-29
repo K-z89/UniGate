@@ -5,6 +5,7 @@ analyzer:
     - ios/**
     - macos/**
     - linux/**
+    - windows/**
   language:
     strict-casts: true
     strict-inference: true

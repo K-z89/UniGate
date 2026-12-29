@@ -1,6 +1,33 @@
 # android
 
-Android `VpnService` integration.
+Android `VpnService` integration. The Gradle runner is generated
+(`flutter create --platforms=android --org com.unigate`); application id
+and namespace are `com.unigate.app`, minSdk is at least 24 (gomobile
+`-androidapi 24`), ABIs are arm64-v8a / armeabi-v7a / x86_64.
+
+## Core link
+
+`scripts/build_android_core.sh` runs
+`gomobile bind -javapkg=com.unigate -o app/android/app/libs/unigate.aar ./mobile`
+(package `core/mobile`, sing-box tags), generating the Java class
+`com.unigate.mobile.Mobile` with static `start`, `stop`, `switchNode`,
+`reload`, `statusJSON`, `statsJSON`, `probeJSON`, `parseImportJSON`,
+`buildConfigJSON`, `registerWarpJSON`, `importWarpLicenseJSON`,
+`version`, `startTun(fd, payload)`, and the `SocketProtector` interface
+(`boolean protect(long fd)`, registered via `setSocketProtector`) — each
+returning the JSON envelope documented in `core/mobile/mobile.go`.
+
+`android/app/build.gradle.kts` picks the CoreEngine implementation by AAR
+presence (flatDir + `implementation(files(...))`; `unigate-core.aar` is
+accepted as a legacy name):
+
+- AAR present → `src/coreReal/kotlin/.../CoreEngine.kt`: direct
+  `Mobile.*` calls, envelope unwrapping, structured error codes. No
+  reflection.
+- AAR absent → `src/coreStub/kotlin/.../CoreEngine.kt`: same API, every
+  call fails with `core_unavailable`. Debug builds work core-less;
+  release builds fail fast with instructions unless
+  `-PallowMissingCore=true`.
 
 ## What exists
 
@@ -8,39 +35,29 @@ Android `VpnService` integration.
   (specialUse), POST_NOTIFICATIONS, WAKE_LOCK permissions;
   `UniGateVpnService` declared with `BIND_VPN_SERVICE` and the
   `android.net.VpnService` intent filter.
-- `app/src/main/kotlin/com/unigate/app/UniGateVpnService.kt` — TUN builder
-  (172.19.0.1/30, default routes v4+v6, DNS 1.1.1.1, MTU 1280 in gaming
-  mode), foreground notification with speed text and Disconnect / Switch
-  actions, partial WakeLock in gaming mode, `onRevoke` teardown.
-- `MainActivity.kt` — MethodChannel `unigate/core` implementing the bridge
-  contract (`parseImport`, `buildConfig`, `start`, `stop`, `switchNode`,
-  `status`, `probe`, `stats`, `registerWarp`). `start` requests VPN
+- `UniGateVpnService.kt` — TUN builder (172.19.0.1/30, default routes
+  v4+v6, DNS 1.1.1.1, MTU 1280 in gaming mode), foreground notification
+  with live speed (stats polled every 2 s) and Disconnect / Switch
+  actions, partial WakeLock in gaming mode, `onRevoke` teardown, core
+  start/stop/switch on a background executor, `protectSocket()` wrapping
+  `VpnService.protect`.
+- `MainActivity.kt` — MethodChannel `unigate/core` (`parseImport`,
+  `buildConfig`, `start`, `stop`, `switchNode`, `status`, `probe`,
+  `stats`, `registerWarp`). Blocking core calls run on a single-thread
+  executor with results posted to the main thread. `start` requests VPN
   permission via `VpnService.prepare` and launches the service.
-- `CoreEngine.kt` — reflection-based link to the gomobile class
-  `unigate.core.Core`. Compiles and runs without the AAR; every call then
-  fails with a structured `core_unavailable` PlatformException that Dart
-  surfaces as `CoreUnavailableException`.
+- Optional release signing via `android/key.properties` (git-ignored);
+  debug signing otherwise.
 
-## Integration steps
+## Remaining gaps
 
-1. Generate runners if needed (see `../README.md`), restoring the manifest
-   and Kotlin files from git afterwards.
-2. Build the core AAR: `../scripts/build_android_core.sh`
-   (assumes the Go package is `core/mobile`; adjust if the core team
-   names it differently). This writes `app/libs/unigate-core.aar`.
-3. In `android/app/build.gradle.kts` add:
-   `implementation(files("libs/unigate-core.aar"))`
-   and set `minSdk = 24` or higher, `compileSdk` per current Flutter.
-4. Confirm the gomobile-exported class/method names match `CoreEngine`
-   (`unigate.core.Core` with static `parseImport`, `buildConfig`, `start`,
-   `stop`, `switchNode`, `status`, `probe`, `stats`, `registerWarp`,
-   `startTun(fd, config)`, `protectSocket(fd)`), or update `CoreEngine`.
-   The core must call `VpnService.protect()` on outbound sockets; pass a
-   protect callback into the core at `startTun` time if the exported API
-   requires it — this is the main open engine-link item.
-5. Notification speed updates: poll core `stats` in the service (or push
-   from Dart) and call `updateSpeed(downBps, upBps)`.
-6. Split tunneling: apply `settings.routing.splitTunnelApps` with
-   `Builder.addDisallowedApplication` per package before `establish()`
-   (not wired yet — config reaches the service as JSON; parse the list
-   natively or pass it as a separate intent extra).
+- **On-device verification:** `CoreEngine.startTun` registers a
+  `SocketProtector` wrapping `VpnService.protect` and passes the
+  established TUN fd to `Mobile.startTun` (the core duplicates it), but
+  this has not run on a real device yet.
+- Split tunneling: `settings.routing.splitTunnelApps` reaches the core
+  config (`split_tunnel.exclude_packages`) but is not yet applied via
+  `Builder.addDisallowedApplication` per package before `establish()`.
+- Not yet built on a machine with the Android SDK/NDK in this
+  environment; Gradle wiring is correct-by-construction and exercised by
+  the release workflow.

@@ -21,9 +21,19 @@ import (
 // JSON envelope documented in package mobile; the caller must release it
 // with UniGateFree.
 
+func goString(s *C.char) string {
+	if s == nil {
+		return ""
+	}
+	return C.GoString(s)
+}
+
+//export UniGateVersion
+func UniGateVersion() *C.char { return C.CString(mobile.Version()) }
+
 //export UniGateStart
 func UniGateStart(payload *C.char) *C.char {
-	return C.CString(mobile.Start(C.GoString(payload)))
+	return C.CString(mobile.Start(goString(payload)))
 }
 
 //export UniGateStop
@@ -31,7 +41,7 @@ func UniGateStop() *C.char { return C.CString(mobile.Stop()) }
 
 //export UniGateSwitchNode
 func UniGateSwitchNode(tag *C.char) *C.char {
-	return C.CString(mobile.SwitchNode(C.GoString(tag)))
+	return C.CString(mobile.SwitchNode(goString(tag)))
 }
 
 //export UniGateReload
@@ -45,27 +55,27 @@ func UniGateStatsJSON() *C.char { return C.CString(mobile.StatsJSON()) }
 
 //export UniGateProbeJSON
 func UniGateProbeJSON(payload *C.char) *C.char {
-	return C.CString(mobile.ProbeJSON(C.GoString(payload)))
+	return C.CString(mobile.ProbeJSON(goString(payload)))
 }
 
 //export UniGateParseImportJSON
 func UniGateParseImportJSON(raw *C.char) *C.char {
-	return C.CString(mobile.ParseImportJSON(C.GoString(raw)))
+	return C.CString(mobile.ParseImportJSON(goString(raw)))
 }
 
 //export UniGateBuildConfigJSON
 func UniGateBuildConfigJSON(settings *C.char) *C.char {
-	return C.CString(mobile.BuildConfigJSON(C.GoString(settings)))
+	return C.CString(mobile.BuildConfigJSON(goString(settings)))
 }
 
 //export UniGateRegisterWarpJSON
 func UniGateRegisterWarpJSON(accountPath *C.char) *C.char {
-	return C.CString(mobile.RegisterWarpJSON(C.GoString(accountPath)))
+	return C.CString(mobile.RegisterWarpJSON(goString(accountPath)))
 }
 
 //export UniGateImportWarpLicenseJSON
 func UniGateImportWarpLicenseJSON(accountPath, licenseKey *C.char) *C.char {
-	return C.CString(mobile.ImportWarpLicenseJSON(C.GoString(accountPath), C.GoString(licenseKey)))
+	return C.CString(mobile.ImportWarpLicenseJSON(goString(accountPath), goString(licenseKey)))
 }
 
 //export UniGateFree

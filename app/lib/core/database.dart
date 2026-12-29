@@ -15,7 +15,18 @@ class AppDatabase {
     final dir = await getApplicationSupportDirectory();
     final db = await openDatabase(
       p.join(dir.path, 'unigate.db'),
-      version: 1,
+      version: 2,
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await db.execute(
+            'ALTER TABLE profiles ADD COLUMN updated_at INTEGER NOT NULL '
+            'DEFAULT 0',
+          );
+          await db.execute(
+            'UPDATE profiles SET updated_at = created_at',
+          );
+        }
+      },
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE profiles(
@@ -24,7 +35,8 @@ class AppDatabase {
             source_type TEXT NOT NULL,
             subscription_secret_key TEXT,
             subscription_json TEXT,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL DEFAULT 0
           )''');
         await db.execute('''
           CREATE TABLE nodes(
@@ -75,6 +87,7 @@ class AppDatabase {
             ? null
             : jsonEncode(profile.subscription!.toJson()),
         'created_at': profile.createdAtMs,
+        'updated_at': profile.updatedAtMs,
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
@@ -96,6 +109,7 @@ class AppDatabase {
                 jsonDecode(subJson) as Map<String, dynamic>,
               ),
         createdAtMs: (row['created_at']! as num).toInt(),
+        updatedAtMs: (row['updated_at'] as num?)?.toInt() ?? 0,
       );
     }).toList();
   }
@@ -105,6 +119,34 @@ class AppDatabase {
     await db.delete('nodes', where: 'profile_id = ?', whereArgs: [profileId]);
     await db.delete('mtproto', where: 'profile_id = ?', whereArgs: [profileId]);
     await db.delete('profiles', where: 'id = ?', whereArgs: [profileId]);
+  }
+
+  /// Records a successful subscription refresh: new quota metadata and the
+  /// refresh timestamp the auto-update scheduler bases due checks on.
+  Future<void> updateProfileSubscription(
+    String profileId,
+    SubscriptionInfo? subscription,
+    int updatedAtMs,
+  ) async {
+    final db = await _database;
+    await db.update(
+      'profiles',
+      <String, Object?>{
+        'subscription_json':
+            subscription == null ? null : jsonEncode(subscription.toJson()),
+        'updated_at': updatedAtMs,
+      },
+      where: 'id = ?',
+      whereArgs: <Object?>[profileId],
+    );
+  }
+
+  /// Removes a profile's nodes/MTProto rows (secrets are deleted by the
+  /// caller) ahead of storing a refreshed subscription payload.
+  Future<void> deleteProfileChildren(String profileId) async {
+    final db = await _database;
+    await db.delete('nodes', where: 'profile_id = ?', whereArgs: [profileId]);
+    await db.delete('mtproto', where: 'profile_id = ?', whereArgs: [profileId]);
   }
 
   Future<void> insertNode(NodeProfile node) async {

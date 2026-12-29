@@ -66,9 +66,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             child: AnimatedBuilder(
               animation: _pulse,
               builder: (context, child) {
-                final scale = connection.running
-                    ? 1.0 + (_pulse.value * 0.04)
-                    : 1.0;
+                final scale =
+                    connection.running ? 1.0 + (_pulse.value * 0.04) : 1.0;
                 return Transform.scale(scale: scale, child: child);
               },
               child: SizedBox(
@@ -193,8 +192,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           const SizedBox(height: 12),
           _TrafficCard(
             profile: activeProfile,
-            sessionUp: stats.upTotal,
-            sessionDown: stats.downTotal,
+            // Only unflushed session bytes are added on top of stored
+            // rows; after disconnect they live in usage_daily, and the
+            // core counters keep their last totals until the next start.
+            sessionUp: connection.running ? stats.upTotal : 0,
+            sessionDown: connection.running ? stats.downTotal : 0,
           ),
           const SizedBox(height: 12),
           Card(
