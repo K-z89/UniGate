@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "phase-*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go-core:
+    name: Go core tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test with race detector
+        run: go test -race ./...
+
+  flutter-app:
+    name: Flutter analyze and test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install dependencies
+        run: |
+          python3 ../scripts/generate_icons.py
+          flutter pub get
+      - name: Analyze
+        run: flutter analyze
+      - name: Test
+        run: flutter test
+
+  go-core-singbox:
+    name: Go core vet/test (sing-box tags)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
+    env:
+      SINGBOX_TAGS: "with_singbox with_quic with_wireguard with_utls"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+      - name: Vet with sing-box tags
+        run: go vet -tags "$SINGBOX_TAGS" ./...
+      - name: Test with sing-box tags
+        run: go test -tags "$SINGBOX_TAGS" ./...
+      - name: Vet desktop c-shared entrypoint tags
+        run: go vet -tags "unigate_cshared unigate_desktop $SINGBOX_TAGS" ./cmd/unigate-core ./mobile
