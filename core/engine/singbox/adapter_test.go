@@ -87,6 +87,8 @@ func TestBuiltConfigsParseInSingBox(t *testing.T) {
 			Warp: warpSettings(configbuilder.WarpAll)},
 		"warp-smart": {Mode: configbuilder.ModeAutopilot, Nodes: nodes(t),
 			Warp: warpSettings(configbuilder.WarpSmart)},
+		"android": {Mode: configbuilder.ModeManual, Platform: "android", Nodes: nodes(t),
+			Routing: configbuilder.RoutingSettings{BypassIran: true, BypassPrivate: true}},
 		"routing": {Mode: configbuilder.ModeManual, Nodes: nodes(t),
 			Routing: configbuilder.RoutingSettings{
 				BypassIran: true, BypassPrivate: true, AdBlock: true,
@@ -304,8 +306,15 @@ func TestTrafficTotalsCountRealBytes(t *testing.T) {
 	}
 }
 
-func TestWithAutoDetectInterface(t *testing.T) {
-	out, err := withAutoDetectInterface([]byte(`{"outbounds":[],"route":{"final":"direct"}}`))
+func TestNormalizeTunConfig(t *testing.T) {
+	raw := []byte(`{
+		"dns": {"servers": [{"type": "local", "tag": "dns-local", "detour": "direct"}], "final": "dns-local"},
+		"inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "mtu": 9000, "stack": "gvisor"}],
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"},
+		"experimental": {"cache_file": {"enabled": true}}
+	}`)
+	out, err := normalizeTunConfig(raw, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,21 +322,157 @@ func TestWithAutoDetectInterface(t *testing.T) {
 	if err := json.Unmarshal(out, &config); err != nil {
 		t.Fatal(err)
 	}
-	route := config["route"].(map[string]any)
-	if route["auto_detect_interface"] != true || route["final"] != "direct" {
-		t.Fatalf("route: %v", route)
+	if config["route"].(map[string]any)["auto_detect_interface"] != true {
+		t.Fatalf("route: %v", config["route"])
 	}
-	out, err = withAutoDetectInterface([]byte(`{"outbounds":[]}`))
+	server := config["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	if server["type"] != "udp" || server["server"] != configbuilder.DefaultDNSBootstrapServer {
+		t.Fatalf("dns-local not rewritten to bootstrap UDP: %v", server)
+	}
+	if _, hasExperimental := config["experimental"]; hasExperimental {
+		t.Fatalf("path-less cache_file must be dropped: %v", config["experimental"])
+	}
+	tun := config["inbounds"].([]any)[0].(map[string]any)
+	if tun["mtu"].(float64) != 1500 || tun["dns_mode"] != "hijack" {
+		t.Fatalf("tun not normalized: %v", tun)
+	}
+	if err := ValidateConfig(out); err != nil {
+		t.Fatalf("normalized config rejected by sing-box: %v", err)
+	}
+
+	// Absolute cache path (injected by the Android service) survives;
+	// no protector means no forced auto_detect_interface.
+	raw = []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "mtu": 1500}],
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct"},
+		"experimental": {"cache_file": {"enabled": true, "path": "/data/user/0/com.unigate.app/files/cache.db"}}
+	}`)
+	out, err = normalizeTunConfig(raw, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal(out, &config); err != nil {
 		t.Fatal(err)
 	}
-	if config["route"].(map[string]any)["auto_detect_interface"] != true {
-		t.Fatalf("config: %v", config)
+	if _, has := config["route"].(map[string]any)["auto_detect_interface"]; has {
+		t.Fatal("auto_detect_interface forced without protector")
 	}
-	if _, err := withAutoDetectInterface([]byte(`not json`)); err == nil {
+	if _, has := config["experimental"]; !has {
+		t.Fatal("absolute cache_file path must be kept")
+	}
+
+	// No tun inbound is a hard error, never a fake start.
+	if _, err := normalizeTunConfig([]byte(`{"outbounds":[]}`), true); err == nil {
+		t.Fatal("config without tun inbound should fail")
+	}
+	if _, err := normalizeTunConfig([]byte(`not json`), true); err == nil {
 		t.Fatal("invalid JSON should fail")
+	}
+}
+
+func TestStripRemoteRuleSets(t *testing.T) {
+	res, err := configbuilder.Build(configbuilder.Settings{
+		Mode: configbuilder.ModeManual, Platform: "android", Nodes: nodes(t),
+		Routing: configbuilder.RoutingSettings{BypassIran: true, BypassPrivate: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripped, changed, err := stripRemoteRuleSets(res.Config)
+	if err != nil || !changed {
+		t.Fatalf("strip: changed=%v err=%v", changed, err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(stripped, &config); err != nil {
+		t.Fatal(err)
+	}
+	route := config["route"].(map[string]any)
+	if _, has := route["rule_set"]; has {
+		t.Fatalf("remote rule-sets remain: %v", route["rule_set"])
+	}
+	rulesJSON, _ := json.Marshal(route["rules"])
+	if bytes.Contains(rulesJSON, []byte("geosite-ir")) {
+		t.Fatalf("rules referencing stripped sets remain: %s", rulesJSON)
+	}
+	if route["final"] != "proxy" {
+		t.Fatalf("final changed: %v", route["final"])
+	}
+	if err := ValidateConfig(stripped); err != nil {
+		t.Fatalf("stripped config rejected by sing-box: %v", err)
+	}
+	// Idempotent: nothing left to strip.
+	if _, changed, err := stripRemoteRuleSets(stripped); err != nil || changed {
+		t.Fatalf("second strip: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestEphemeralConfigBootstrapDNS(t *testing.T) {
+	node := parser.Node{
+		Name: "stub", Protocol: parser.ProtoVLESS, Server: "vip.example", Port: 443,
+		Raw: "vless://" + uuid + "@vip.example:443?type=ws&security=tls&sni=vip.example&path=%2Fws#WS",
+	}
+	raw, tag, err := ephemeralConfig(node.Hydrated(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	route := config["route"].(map[string]any)
+	if route["final"] != tag || route["default_domain_resolver"] != "dns-local" ||
+		route["auto_detect_interface"] != true {
+		t.Fatalf("ephemeral route: %v", route)
+	}
+	server := config["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	if server["type"] != "udp" {
+		t.Fatalf("ephemeral dns must not be type=local: %v", server)
+	}
+	if _, hasDetour := server["detour"]; hasDetour {
+		t.Fatalf("ephemeral dns must not detour to empty direct: %v", server)
+	}
+	outbound := config["outbounds"].([]any)[0].(map[string]any)
+	if outbound["uuid"] != uuid || outbound["transport"] == nil {
+		t.Fatalf("ephemeral outbound not hydrated: %v", outbound)
+	}
+	if err := ValidateConfig(raw); err != nil {
+		t.Fatalf("ephemeral config rejected by sing-box: %v", err)
+	}
+}
+
+// TestAndroidShapedConfigStartsInstance starts (not just parses) an
+// Android-shaped built config with the tun inbound removed for the
+// test host. Parse-only validation missed sing-box rejecting
+// detour:"direct" on the DNS server at transport start, which is
+// exactly the class of failure that left Android connected-but-dead.
+func TestAndroidShapedConfigStartsInstance(t *testing.T) {
+	node, err := parser.ParseURI("vless://" + uuid +
+		"@vip.example:443?type=ws&security=tls&sni=vip.example&path=%2Fws&host=vip.example#WS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := configbuilder.Build(configbuilder.Settings{
+		Mode: configbuilder.ModeManual, Platform: "android",
+		Nodes: []parser.Node{node}, Selected: "WS",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(res.Config, &config); err != nil {
+		t.Fatal(err)
+	}
+	delete(config, "inbounds") // tun creation needs privileges/platform fd
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := New()
+	if err := engine.Start(context.Background(), raw); err != nil {
+		t.Fatalf("android-shaped config failed to start: %v", err)
+	}
+	if err := engine.Stop(); err != nil {
+		t.Fatal(err)
 	}
 }

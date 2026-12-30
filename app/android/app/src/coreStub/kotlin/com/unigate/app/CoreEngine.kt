@@ -50,4 +50,8 @@ object CoreEngine {
     fun startTun(fd: Int, configJson: String, protector: (Long) -> Boolean) {
         unavailable()
     }
+
+    fun clearProtector() {
+        // No core, no protector to clear.
+    }
 }

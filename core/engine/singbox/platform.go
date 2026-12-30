@@ -38,6 +38,17 @@ func newTunPlatform(fd int, protector bridge.SocketProtector) (adapter.PlatformI
 	return &tunPlatform{fd: fd, protector: protector}, nil
 }
 
+// newProtectorPlatform returns a platform interface that only carries
+// the socket protector (no TUN fd), for ephemeral real-delay probe
+// instances: their outbound sockets must bypass a running VPN exactly
+// like the main instance's do. Nil protector, nil platform.
+func newProtectorPlatform(protector bridge.SocketProtector) (adapter.PlatformInterface, error) {
+	if protector == nil {
+		return nil, nil
+	}
+	return &tunPlatform{fd: -1, protector: protector}, nil
+}
+
 func (p *tunPlatform) Initialize(adapter.NetworkManager) error { return nil }
 
 func (p *tunPlatform) UsePlatformAutoDetectInterfaceControl() bool {
@@ -54,12 +65,17 @@ func (p *tunPlatform) AutoDetectInterfaceControl(fd int) error {
 	return nil
 }
 
-func (p *tunPlatform) UsePlatformInterface() bool { return true }
+// UsePlatformInterface is only true when a real TUN fd was supplied;
+// a protector-only platform (probing) must not claim the TUN inbound.
+func (p *tunPlatform) UsePlatformInterface() bool { return p.fd >= 0 }
 
 // OpenInterface duplicates the caller's fd (the caller keeps ownership of
 // its copy) and hands the duplicate to sing-tun, which skips all
 // address/route configuration for externally-owned fds.
 func (p *tunPlatform) OpenInterface(options *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
+	if p.fd < 0 {
+		return nil, fmt.Errorf("no tun fd supplied to platform interface")
+	}
 	dupFd, err := unix.Dup(p.fd)
 	if err != nil {
 		return nil, fmt.Errorf("duplicating tun fd: %w", err)

@@ -340,3 +340,114 @@ func TestBuildErrorsAndValidate(t *testing.T) {
 		t.Fatal("validate should catch duplicate tags")
 	}
 }
+
+// TestBuildAndroidTunDNSRoute pins the Android config shape that the
+// VpnService + StartTun path depends on. Each assertion is a former
+// connected-but-no-traffic root cause: dead type=local DNS on Android,
+// 9000 MTU against a 1500 platform TUN, cache_file defaulting into an
+// unwritable cwd, and a localhost mixed inbound that can fail start.
+func TestBuildAndroidTunDNSRoute(t *testing.T) {
+	node := mustParse(t, "vless://"+uuid+"@vip.example:443?type=ws&security=tls&sni=vip.example&path=%2Fws&host=vip.example#WS")
+	res, err := Build(Settings{
+		Mode: ModeManual, Platform: "android", Nodes: []parser.Node{node},
+		Selected: "WS",
+		Routing:  RoutingSettings{BypassIran: true, BypassPrivate: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := decode(t, res)
+	if _, hasExperimental := cfg["experimental"]; hasExperimental {
+		t.Fatalf("cache_file must be omitted without an absolute path: %v", cfg["experimental"])
+	}
+	inbounds := cfg["inbounds"].([]any)
+	if len(inbounds) != 1 {
+		t.Fatalf("android should have only the tun inbound, got %v", inbounds)
+	}
+	tun := findByTag(inbounds, "tun-in")
+	if tun["mtu"].(float64) != 1500 || tun["stack"] != "gvisor" ||
+		tun["dns_mode"] != "hijack" || tun["auto_route"] != true {
+		t.Fatalf("android tun: %+v", tun)
+	}
+	addresses := tun["address"].([]any)
+	if addresses[0] != "172.19.0.1/30" || addresses[1] != "fdfe:dcba:9876::1/126" {
+		t.Fatalf("tun addresses: %v", addresses)
+	}
+	dns := cfg["dns"].(map[string]any)
+	servers := dns["servers"].([]any)
+	local := findByTag(servers, "dns-local")
+	if local["type"] != "udp" || local["server"] != DefaultDNSBootstrapServer {
+		t.Fatalf("android dns-local must be explicit UDP bootstrap: %+v", local)
+	}
+	if _, hasDetour := local["detour"]; hasDetour {
+		t.Fatalf("android dns-local must be explicit UDP bootstrap: %+v", local)
+	}
+	remote := findByTag(servers, "dns-remote")
+	if remote["type"] != "https" || remote["detour"] != "proxy" {
+		t.Fatalf("dns-remote: %+v", remote)
+	}
+	if dns["final"] != "dns-remote" {
+		t.Fatalf("dns final: %v", dns)
+	}
+	route := cfg["route"].(map[string]any)
+	if route["final"] != "proxy" || route["default_domain_resolver"] != "dns-local" {
+		t.Fatalf("route: %+v", route)
+	}
+	if _, hasAutoDetect := route["auto_detect_interface"]; hasAutoDetect {
+		t.Fatal("builder must not set auto_detect_interface on android; StartTun forces it with the protector")
+	}
+	selector := findByTag(cfg["outbounds"].([]any), "proxy")
+	if selector["default"] != "WS" {
+		t.Fatalf("selector default: %+v", selector)
+	}
+}
+
+// TestBuildDesktopKeepsLocalDNSAndCachePath: non-Android platforms keep
+// the OS resolver, and an explicit cache path re-enables cache_file.
+func TestBuildDesktopKeepsLocalDNSAndCachePath(t *testing.T) {
+	res, err := Build(Settings{
+		Mode: ModeManual, Platform: "linux", Nodes: testNodes(t),
+		CacheFilePath: "/tmp/unigate-cache.db",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := decode(t, res)
+	local := findByTag(cfg["dns"].(map[string]any)["servers"].([]any), "dns-local")
+	if local["type"] != "local" {
+		t.Fatalf("desktop dns-local: %+v", local)
+	}
+	experimental := cfg["experimental"].(map[string]any)
+	cacheFile := experimental["cache_file"].(map[string]any)
+	if cacheFile["enabled"] != true || cacheFile["path"] != "/tmp/unigate-cache.db" {
+		t.Fatalf("cache_file: %+v", cacheFile)
+	}
+	if findByTag(cfg["inbounds"].([]any), "mixed-in") == nil {
+		t.Fatal("desktop should keep the mixed inbound")
+	}
+}
+
+// TestBuildHydratesStubNodeFromRaw: a stub node (no credentials) plus
+// its raw URI must build a full outbound, not an empty-UUID one.
+func TestBuildHydratesStubNodeFromRaw(t *testing.T) {
+	raw := "vless://" + uuid + "@vip.example:443?type=ws&security=tls&sni=vip.example&path=%2Fws&host=cdn.example#Original"
+	stub := parser.Node{
+		Name: "Renamed", Protocol: parser.ProtoVLESS,
+		Server: "vip.example", Port: 443, Raw: raw,
+	}
+	res, err := Build(Settings{Mode: ModeManual, Platform: "android", Nodes: []parser.Node{stub}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := decode(t, res)
+	outbound := findByTag(cfg["outbounds"].([]any), "Renamed")
+	if outbound == nil {
+		t.Fatalf("outbounds: %v", cfg["outbounds"])
+	}
+	if outbound["uuid"] != uuid {
+		t.Fatalf("hydrated uuid missing: %+v", outbound)
+	}
+	if outbound["tls"] == nil || outbound["transport"] == nil {
+		t.Fatalf("hydrated tls/transport missing: %+v", outbound)
+	}
+}

@@ -114,3 +114,25 @@ func TestMobileVersionTunAndProtector(t *testing.T) {
 	}
 	_ = Stop()
 }
+
+// TestMobileProbeStubNodeKind: the app's probe payload shape (stub +
+// raw URI) must produce classified results, not a bare failure.
+func TestMobileProbeStubNodeKind(t *testing.T) {
+	payload := `{"mode":"tcp","nodes":[{"id":"1","name":"WS","protocol":"vless",` +
+		`"server":"127.0.0.1","port":1,` +
+		`"raw":"vless://11111111-2222-3333-4444-555555555555@127.0.0.1:1?type=ws&security=tls#WS"}]}`
+	env := decodeEnvelope(t, ProbeJSON(payload))
+	if !env.OK {
+		t.Fatalf("probe envelope: %+v", env.Error)
+	}
+	data, _ := json.Marshal(env.Data)
+	if !strings.Contains(string(data), `"error_kind":"refused"`) {
+		t.Fatalf("probe data missing classified kind: %s", data)
+	}
+	// StartTun with tun-disabled settings is a structured error.
+	env = decodeEnvelope(t, StartTun(42,
+		`{"mode":"manual","tun":{"enabled":false},"nodes":[{"name":"S","protocol":"socks","server":"127.0.0.1","port":1080}]}`))
+	if env.OK || env.Error == nil || env.Error.Code != "tun_disabled" {
+		t.Fatalf("startTun tun-disabled envelope: %+v", env)
+	}
+}

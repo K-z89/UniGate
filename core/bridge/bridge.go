@@ -139,6 +139,11 @@ type Bridge struct {
 
 	protector SocketProtector
 	tunActive bool
+	// startDone is non-nil while an engine start is in flight (rule-set
+	// download can take tens of seconds). Stop waits on it instead of
+	// reporting success while the start later completes behind a
+	// torn-down TUN.
+	startDone chan struct{}
 }
 
 // New creates a Bridge. A nil engine means "not linked" (structured errors
@@ -219,6 +224,19 @@ func (b *Bridge) startPayload(ctx context.Context, payload []byte, opts startOpt
 	if err := json.Unmarshal(payload, &settings); err != nil {
 		return errf("invalid_settings", "cannot decode settings: %v", err)
 	}
+	if opts.useTun {
+		// A caller-supplied TUN fd only exists on Android (VpnService)
+		// in this app; defaulting the platform here makes the builder
+		// emit Android DNS/MTU/stack defaults even when the caller
+		// forgot to say so. Desktop TUN creation goes through Start.
+		if settings.Platform == "" {
+			settings.Platform = "android"
+		}
+		if settings.TUN.Enabled != nil && !*settings.TUN.Enabled {
+			return errf("tun_disabled",
+				"StartTun requires the tun inbound; settings disable it")
+		}
+	}
 	return b.startWithSettings(ctx, settings, opts)
 }
 
@@ -259,12 +277,22 @@ func (b *Bridge) startWithConfig(ctx context.Context, configJSON []byte, opts st
 
 func (b *Bridge) startConfig(ctx context.Context, configJSON []byte, opts startOptions) error {
 	b.mu.Lock()
-	if b.running {
+	if b.running || b.startDone != nil {
 		b.mu.Unlock()
 		return errf("already_running", "engine is already running; Stop or Reload first")
 	}
 	engine := b.engine
+	startDone := make(chan struct{})
+	b.startDone = startDone
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		if b.startDone == startDone {
+			b.startDone = nil
+		}
+		b.mu.Unlock()
+		close(startDone)
+	}()
 
 	var err error
 	if opts.useTun {
@@ -296,6 +324,18 @@ func (b *Bridge) startConfig(ctx context.Context, configJSON []byte, opts startO
 // traffic totals are folded into the session counters first, so Stats
 // keeps reporting the finished session after Stop.
 func (b *Bridge) Stop() error {
+	// Wait out an in-flight start first: stopping "successfully"
+	// while StartTun is still downloading rule-sets would let the
+	// engine come up after the caller tore the TUN down.
+	for {
+		b.mu.Lock()
+		startDone := b.startDone
+		b.mu.Unlock()
+		if startDone == nil {
+			break
+		}
+		<-startDone
+	}
 	b.mu.Lock()
 	if !b.running {
 		b.mu.Unlock()
@@ -384,18 +424,34 @@ type ProbeResult struct {
 }
 
 // Probe runs tcp|gaming|real probing over nodes.
+//
+// Nodes are hydrated from their Raw URI first: the app's probe payload
+// carries only a stub (id/name/protocol/server/port) plus the stored
+// raw URI, and real-delay probing a stub builds a credential-less
+// outbound that every server rejects. Probe sockets are protected
+// with the registered socket protector (Android VpnService.protect)
+// so probing while the VPN is up does not route into the TUN.
 func (b *Bridge) Probe(ctx context.Context, mode string, nodes []parser.Node) (ProbeResult, error) {
+	hydrated := make([]parser.Node, len(nodes))
+	for i, node := range nodes {
+		hydrated[i] = node.Hydrated()
+	}
+	nodes = hydrated
+	b.mu.Lock()
+	protector := b.protector
+	b.mu.Unlock()
+	control := probe.ProtectControl(protector)
 	switch strings.ToLower(mode) {
 	case "", ProbeTCP:
 		return ProbeResult{
 			Mode:    ProbeTCP,
-			Results: probe.PingNodes(ctx, nodes, 5*time.Second, 16),
+			Results: probe.PingNodes(ctx, nodes, 5*time.Second, 16, control),
 		}, nil
 	case ProbeGaming:
 		out := ProbeResult{Mode: ProbeGaming}
 		for _, node := range nodes {
 			out.Stability = append(out.Stability,
-				probe.GamingProbe(ctx, node, 20, 100*time.Millisecond, 2*time.Second))
+				probe.GamingProbe(ctx, node, 20, 100*time.Millisecond, 2*time.Second, control))
 		}
 		out.Stability = probe.RankGaming(out.Stability)
 		return out, nil
@@ -406,22 +462,57 @@ func (b *Bridge) Probe(ctx context.Context, mode string, nodes []parser.Node) (P
 			delayer = d
 		}
 		b.mu.Unlock()
-		out := ProbeResult{Mode: ProbeReal}
-		for _, node := range nodes {
-			ms, err := probe.RealDelay(ctx, delayer, node, "")
-			r := probe.Result{
-				Name: node.Name, Server: node.Server, Port: node.Port,
-				Protocol: string(node.Protocol), DelayMs: float64(ms),
-			}
-			if err != nil {
-				r.DelayMs = -1
-				r.Error = err.Error()
-			}
-			out.Results = append(out.Results, r)
-		}
+		out := ProbeResult{Mode: ProbeReal, Results: make([]probe.Result, len(nodes))}
 		if delayer == nil {
+			for i, node := range nodes {
+				out.Results[i] = probe.Result{
+					Name: node.Name, Server: node.Server, Port: node.Port,
+					Protocol: string(node.Protocol), DelayMs: -1,
+					Error:     probe.ErrRealDelayUnavailable.Message,
+					ErrorKind: "unavailable",
+				}
+			}
 			return out, probe.ErrRealDelayUnavailable
 		}
+		// Real delay spins an ephemeral sing-box instance per node;
+		// run a bounded pool instead of strictly sequentially so a
+		// subscription-sized list does not serialise into the caller's
+		// overall deadline (later nodes used to report timeout purely
+		// because earlier ones consumed the budget). Order preserved.
+		const realConcurrency = 8
+		sem := make(chan struct{}, realConcurrency)
+		var wg sync.WaitGroup
+		for i, node := range nodes {
+			wg.Add(1)
+			go func(i int, node parser.Node) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					out.Results[i] = probe.Result{
+						Name: node.Name, Server: node.Server, Port: node.Port,
+						Protocol: string(node.Protocol), DelayMs: -1,
+						Error: ctx.Err().Error(), ErrorKind: probe.ClassifyError(ctx.Err()),
+					}
+					return
+				}
+				nodeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				defer cancel()
+				ms, err := probe.RealDelay(nodeCtx, delayer, node, "")
+				r := probe.Result{
+					Name: node.Name, Server: node.Server, Port: node.Port,
+					Protocol: string(node.Protocol), DelayMs: float64(ms),
+				}
+				if err != nil {
+					r.DelayMs = -1
+					r.Error = err.Error()
+					r.ErrorKind = probe.ClassifyError(err)
+				}
+				out.Results[i] = r
+			}(i, node)
+		}
+		wg.Wait()
 		return out, nil
 	default:
 		return ProbeResult{}, errf("invalid_probe_mode", "mode must be tcp, gaming or real")

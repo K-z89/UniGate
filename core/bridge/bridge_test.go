@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,5 +293,127 @@ func TestBridgeSocketProtectorForwarding(t *testing.T) {
 	b.SetSocketProtector(nil)
 	if engine.protector != nil {
 		t.Fatal("protector not cleared")
+	}
+}
+
+// fakeRealEngine records the nodes it was asked to real-delay probe.
+type fakeRealEngine struct {
+	fakeEngine
+	probed []parser.Node
+}
+
+func (f *fakeRealEngine) RealDelay(_ context.Context, node parser.Node, _ string) (int64, error) {
+	f.probed = append(f.probed, node)
+	return 42, nil
+}
+
+// TestBridgeProbeHydratesStubNodes is the regression test for the
+// all-nodes-timeout bug: the app sends stub nodes plus the raw URI,
+// and the core must restore credentials before probing.
+func TestBridgeProbeHydratesStubNodes(t *testing.T) {
+	engine := &fakeRealEngine{}
+	b := New(engine)
+	raw := "vless://11111111-2222-3333-4444-555555555555@vip.example:443" +
+		"?type=ws&security=tls&sni=vip.example&path=%2Fws&host=cdn.example#WS"
+	stub := parser.Node{
+		Name: "WS", Protocol: parser.ProtoVLESS,
+		Server: "vip.example", Port: 443, Raw: raw,
+	}
+	res, err := b.Probe(context.Background(), ProbeReal, []parser.Node{stub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Results) != 1 || res.Results[0].DelayMs != 42 {
+		t.Fatalf("results: %+v", res.Results)
+	}
+	if len(engine.probed) != 1 || engine.probed[0].UUID == "" ||
+		engine.probed[0].Transport == nil || engine.probed[0].TLS == nil {
+		t.Fatalf("node not hydrated before real probe: %+v", engine.probed)
+	}
+}
+
+// TestBridgeProbeTCPProtectorAndKind: TCP probe sockets go through the
+// registered protector, and failures carry a classified error_kind.
+func TestBridgeProbeTCPProtectorAndKind(t *testing.T) {
+	b := New(nil)
+	protected := 0
+	b.SetSocketProtector(func(fd int) bool { protected++; return true })
+	nodes := []parser.Node{{Name: "dead", Protocol: parser.ProtoSOCKS, Server: "127.0.0.1", Port: 1}}
+	res, err := b.Probe(context.Background(), ProbeTCP, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if protected == 0 {
+		t.Fatal("probe socket was not protected")
+	}
+	if res.Results[0].ErrorKind != probe.ErrKindRefused {
+		t.Fatalf("error_kind = %q, want refused (%+v)", res.Results[0].ErrorKind, res.Results[0])
+	}
+}
+
+// TestBridgeStartTunDefaultsAndroidPlatform: settings without a
+// platform started via StartTun must build the Android config shape
+// (bootstrap DNS, no mixed inbound), and tun-disabled settings fail.
+func TestBridgeStartTunDefaultsAndroidPlatform(t *testing.T) {
+	engine := &fakeTrafficEngine{}
+	b := New(engine)
+	settingsJSON := []byte(`{"mode":"manual","nodes":[{"name":"S","protocol":"socks","server":"127.0.0.1","port":1080}]}`)
+	if err := b.StartTun(context.Background(), 42, settingsJSON); err != nil {
+		t.Fatal(err)
+	}
+	config := string(engine.config)
+	for _, want := range []string{`"type": "udp"`, `"dns_mode": "hijack"`, `"mtu": 1500`} {
+		if !strings.Contains(config, want) {
+			t.Fatalf("android tun config missing %q:\n%s", want, config)
+		}
+	}
+	if err := b.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	disabled := []byte(`{"mode":"manual","tun":{"enabled":false},"nodes":[{"name":"S","protocol":"socks","server":"127.0.0.1","port":1080}]}`)
+	err := b.StartTun(context.Background(), 42, disabled)
+	var berr *Error
+	if !errors.As(err, &berr) || berr.Code != "tun_disabled" {
+		t.Fatalf("tun-disabled StartTun: %v", err)
+	}
+}
+
+// blockingEngine blocks Start until released.
+type blockingEngine struct {
+	fakeEngine
+	release chan struct{}
+	entered chan struct{}
+}
+
+func (f *blockingEngine) Start(_ context.Context, config []byte) error {
+	close(f.entered)
+	<-f.release
+	return f.fakeEngine.Start(context.Background(), config)
+}
+
+// TestBridgeStopWaitsForInFlightStart: Stop during a slow start must
+// not return success and then let the engine come up afterwards.
+func TestBridgeStopWaitsForInFlightStart(t *testing.T) {
+	engine := &blockingEngine{release: make(chan struct{}), entered: make(chan struct{})}
+	b := New(engine)
+	startErr := make(chan error, 1)
+	go func() { startErr <- b.StartWithSettings(context.Background(), testSettings()) }()
+	<-engine.entered
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- b.Stop() }()
+	select {
+	case err := <-stopErr:
+		t.Fatalf("Stop returned during in-flight start: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(engine.release)
+	if err := <-startErr; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopErr; err != nil {
+		t.Fatal(err)
+	}
+	if b.Status().Running || engine.started {
+		t.Fatal("engine should be stopped after Stop waited out the start")
 	}
 }

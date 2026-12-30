@@ -128,6 +128,13 @@ class AppStrings {
   String get support => _t('support');
   String get website => _t('website');
   String get quit => _t('quit');
+  String get systemLanguage => _t('systemLanguage');
+  String get subscriptionProfile => _t('subscriptionProfile');
+  String get importedProfile => _t('importedProfile');
+  String get refreshSubscription => _t('refreshSubscription');
+  String get probeFailed => _t('probeFailed');
+  String get unknown => _t('unknown');
+  String get loading => _t('loading');
 
   static const _en = <String, String>{
     'appTitle': 'UniGate',
@@ -235,6 +242,13 @@ class AppStrings {
     'support': 'Support',
     'website': 'Website',
     'quit': 'Quit',
+    'systemLanguage': 'System',
+    'subscriptionProfile': 'Subscription',
+    'importedProfile': 'Imported profile',
+    'refreshSubscription': 'Refresh subscription',
+    'probeFailed': 'Failed',
+    'unknown': 'Unknown',
+    'loading': 'Loading...',
   };
 
   static const _fa = <String, String>{
@@ -343,6 +357,13 @@ class AppStrings {
     'support': 'پشتیبانی',
     'website': 'وب‌سایت',
     'quit': 'خروج',
+    'systemLanguage': 'سیستم',
+    'subscriptionProfile': 'اشتراک',
+    'importedProfile': 'پروفایل واردشده',
+    'refreshSubscription': 'به‌روزرسانی اشتراک',
+    'probeFailed': 'ناموفق',
+    'unknown': 'نامشخص',
+    'loading': 'در حال بارگذاری...',
   };
 }
 
@@ -359,4 +380,19 @@ class _AppStringsDelegate extends LocalizationsDelegate<AppStrings> {
 
   @override
   bool shouldReload(_AppStringsDelegate old) => false;
+}
+
+/// Resolves the effective UI locale from the persisted [choice]
+/// ('system' | 'en' | 'fa') and the device locales in preference
+/// order. An explicit choice wins; otherwise the first supported
+/// device language is used (a Persian device gets Persian), falling
+/// back to English.
+Locale resolveAppLocale(String choice, List<Locale> deviceLocales) {
+  if (choice == 'en' || choice == 'fa') return Locale(choice);
+  for (final locale in deviceLocales) {
+    if (locale.languageCode == 'fa' || locale.languageCode == 'en') {
+      return Locale(locale.languageCode);
+    }
+  }
+  return const Locale('en');
 }

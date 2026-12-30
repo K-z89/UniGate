@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,10 +87,6 @@ func parseOptions(configJSON []byte) (option.Options, error) {
 	return options, nil
 }
 
-func newInstance(configJSON []byte) (*box.Box, error) {
-	return newInstanceWithPlatform(configJSON, nil)
-}
-
 func newInstanceWithPlatform(configJSON []byte, platform adapter.PlatformInterface) (*box.Box, error) {
 	options, err := parseOptions(configJSON)
 	if err != nil {
@@ -129,14 +127,9 @@ func (e *Engine) StartTun(_ context.Context, fd int, configJSON []byte) error {
 	if err != nil {
 		return err
 	}
-	if protector != nil {
-		// The protector is invoked through sing-box's
-		// auto-detect-interface dial control; make sure it is on
-		// regardless of what the config builder emitted.
-		configJSON, err = withAutoDetectInterface(configJSON)
-		if err != nil {
-			return err
-		}
+	configJSON, err = normalizeTunConfig(configJSON, protector != nil)
+	if err != nil {
+		return err
 	}
 	return e.start(configJSON, platform)
 }
@@ -147,6 +140,31 @@ func (e *Engine) start(configJSON []byte, platform adapter.PlatformInterface) er
 	if e.instance != nil {
 		return fmt.Errorf("sing-box engine already running")
 	}
+	err := e.startOnce(configJSON, platform)
+	if err != nil && strings.Contains(err.Error(), "initial rule-set") {
+		// A remote rule-set's initial download is fatal at sing-box
+		// start, and it is fetched through the proxy before the TUN
+		// carries anything. If that fetch fails (node down, rule-set
+		// host filtered, first run with no cache) the whole VPN used
+		// to stay down behind an established TUN. Retry once without
+		// the remote rule-sets: routing degrades to the remaining
+		// rules (typically global proxy) instead of no traffic at
+		// all. The next successful start with a warm cache or a
+		// reachable rule-set host restores full routing.
+		if stripped, changed, stripErr := stripRemoteRuleSets(configJSON); stripErr == nil && changed {
+			if retryErr := e.startOnce(stripped, platform); retryErr == nil {
+				return nil
+			} else {
+				return retryErr
+			}
+		}
+	}
+	return err
+}
+
+// startOnce creates and starts one instance. Caller holds e.mu and has
+// checked no instance is running.
+func (e *Engine) startOnce(configJSON []byte, platform adapter.PlatformInterface) error {
 	instance, err := newInstanceWithPlatform(configJSON, platform)
 	if err != nil {
 		return err
@@ -204,11 +222,16 @@ func (e *Engine) SwitchNode(tag string) error {
 // given node outbound and URLTests through it. The instance is always
 // closed before returning.
 func (e *Engine) RealDelay(ctx context.Context, node parser.Node, url string) (int64, error) {
-	configJSON, tag, err := ephemeralConfig(node)
+	node = node.Hydrated()
+	e.mu.Lock()
+	protector := e.protector
+	e.mu.Unlock()
+	platform, _ := newProtectorPlatform(protector)
+	configJSON, tag, err := ephemeralConfig(node, platform != nil)
 	if err != nil {
 		return -1, err
 	}
-	instance, err := newInstance(configJSON)
+	instance, err := newInstanceWithPlatform(configJSON, platform)
 	if err != nil {
 		return -1, err
 	}
@@ -227,7 +250,7 @@ func (e *Engine) RealDelay(ctx context.Context, node parser.Node, url string) (i
 	if !ok {
 		return -1, fmt.Errorf("ephemeral outbound %q not found", tag)
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	delay, err := urltest.URLTest(probeCtx, url, outbound)
 	if err != nil {
@@ -237,18 +260,40 @@ func (e *Engine) RealDelay(ctx context.Context, node parser.Node, url string) (i
 }
 
 // ephemeralConfig builds a minimal sing-box config with a single node.
-func ephemeralConfig(node parser.Node) ([]byte, string, error) {
+//
+// The DNS section matters as much as the outbound: the node's hostname
+// is resolved through route.default_domain_resolver before dialing, and
+// sing-box's type=local resolver is dead on Android (no
+// /etc/resolv.conf, falls back to 127.0.0.1:53), which made every
+// real-delay probe to a hostname node time out. Use the same explicit
+// UDP bootstrap resolver as the main config builder, detoured direct
+// (and socket-protected when a protector platform is present, so the
+// probe does not route into a running TUN).
+func ephemeralConfig(node parser.Node, useProtector bool) ([]byte, string, error) {
 	const tag = "probe-out"
 	obj, isEndpoint, _, err := configbuilder.NodeOutbound(node, tag, false)
 	if err != nil {
 		return nil, "", err
 	}
+	route := map[string]any{
+		"final":                   tag,
+		"default_domain_resolver": "dns-local",
+	}
+	if useProtector {
+		route["auto_detect_interface"] = true
+	}
 	config := map[string]any{
 		"log":   map[string]any{"level": "error", "timestamp": false},
-		"route": map[string]any{"final": tag},
+		"route": route,
 		"dns": map[string]any{
-			"servers": []any{map[string]any{"type": "local", "tag": "dns-local"}},
-			"final":   "dns-local",
+			// No detour: direct system dialer (detour: "direct" is
+			// rejected by sing-box for empty direct outbounds).
+			"servers": []any{map[string]any{
+				"type": "udp", "tag": "dns-local",
+				"server": configbuilder.DefaultDNSBootstrapServer,
+			}},
+			"final":    "dns-local",
+			"strategy": "prefer_ipv4",
 		},
 	}
 	if isEndpoint {
@@ -261,9 +306,26 @@ func ephemeralConfig(node parser.Node) ([]byte, string, error) {
 	return raw, tag, err
 }
 
-// withAutoDetectInterface returns configJSON with
-// route.auto_detect_interface forced to true.
-func withAutoDetectInterface(configJSON []byte) ([]byte, error) {
+// normalizeTunConfig rewrites a config for a caller-supplied TUN fd
+// (Android VpnService) so platform assumptions the config builder may
+// not have known about cannot silently blackhole traffic:
+//
+//   - a tun inbound must exist (otherwise StartTun would "succeed"
+//     with nothing reading the fd);
+//   - route.auto_detect_interface is forced on when a socket
+//     protector is registered, because sing-box only applies the
+//     platform protect control to outbound dials under it;
+//   - type=local DNS servers become the explicit UDP bootstrap
+//     resolver (type=local is dead on Android, see ephemeralConfig);
+//   - cache_file without an absolute path is dropped: the default
+//     cache.db in the process cwd is unwritable on Android and a
+//     cache_file open failure is fatal at start. The Android service
+//     injects an absolute private-storage path when it wants the
+//     rule-set cache;
+//   - TUN MTU is capped at 1500 to match the VpnService.Builder MTU
+//     cap, and dns_mode defaults to hijack so the TUN DNS hijack
+//     addresses the service advertises actually intercept.
+func normalizeTunConfig(configJSON []byte, useProtector bool) ([]byte, error) {
 	var config map[string]any
 	if err := json.Unmarshal(configJSON, &config); err != nil {
 		return nil, fmt.Errorf("parsing config for tun start: %w", err)
@@ -273,6 +335,132 @@ func withAutoDetectInterface(configJSON []byte) ([]byte, error) {
 		route = map[string]any{}
 		config["route"] = route
 	}
-	route["auto_detect_interface"] = true
+	if useProtector {
+		route["auto_detect_interface"] = true
+	}
+	if dns, ok := config["dns"].(map[string]any); ok {
+		if servers, ok := dns["servers"].([]any); ok {
+			for _, item := range servers {
+				server, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				// sing-box rejects detour to an empty direct outbound;
+				// no detour already means the direct system dialer.
+				if server["detour"] == "direct" {
+					delete(server, "detour")
+				}
+				if server["type"] != "local" {
+					continue
+				}
+				server["type"] = "udp"
+				server["server"] = configbuilder.DefaultDNSBootstrapServer
+				delete(server, "prefer_go")
+				delete(server, "neighbor_domain")
+			}
+		}
+	}
+	if experimental, ok := config["experimental"].(map[string]any); ok {
+		if cacheFile, ok := experimental["cache_file"].(map[string]any); ok {
+			path, _ := cacheFile["path"].(string)
+			if path == "" || !filepath.IsAbs(path) {
+				delete(experimental, "cache_file")
+			}
+		}
+		if len(experimental) == 0 {
+			delete(config, "experimental")
+		}
+	}
+	hasTun := false
+	if inbounds, ok := config["inbounds"].([]any); ok {
+		for _, item := range inbounds {
+			inbound, ok := item.(map[string]any)
+			if !ok || inbound["type"] != "tun" {
+				continue
+			}
+			hasTun = true
+			if mtu, ok := inbound["mtu"].(float64); ok && mtu > 1500 {
+				inbound["mtu"] = 1500
+			}
+			if _, hasMode := inbound["dns_mode"]; !hasMode {
+				inbound["dns_mode"] = "hijack"
+			}
+		}
+	}
+	if !hasTun {
+		return nil, fmt.Errorf("config has no tun inbound; StartTun requires one")
+	}
 	return json.Marshal(config)
+}
+
+// stripRemoteRuleSets removes remote rule-sets and every route/DNS
+// rule referencing them. Used by the start fallback in Engine.start.
+// changed is false when the config has no remote rule-sets.
+func stripRemoteRuleSets(configJSON []byte) (out []byte, changed bool, err error) {
+	var config map[string]any
+	if err := json.Unmarshal(configJSON, &config); err != nil {
+		return nil, false, err
+	}
+	route, _ := config["route"].(map[string]any)
+	if route == nil {
+		return configJSON, false, nil
+	}
+	removed := map[string]bool{}
+	if sets, ok := route["rule_set"].([]any); ok {
+		kept := sets[:0]
+		for _, item := range sets {
+			set, ok := item.(map[string]any)
+			if ok && set["type"] == "remote" {
+				if tag, _ := set["tag"].(string); tag != "" {
+					removed[tag] = true
+				}
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if len(kept) == 0 {
+			delete(route, "rule_set")
+		} else {
+			route["rule_set"] = kept
+		}
+	}
+	if len(removed) == 0 {
+		return configJSON, false, nil
+	}
+	dropRules := func(rules []any) []any {
+		kept := rules[:0]
+		for _, item := range rules {
+			rule, ok := item.(map[string]any)
+			if ok {
+				if refs, ok := rule["rule_set"].([]any); ok {
+					hit := false
+					for _, ref := range refs {
+						if tag, _ := ref.(string); removed[tag] {
+							hit = true
+							break
+						}
+					}
+					if hit {
+						continue
+					}
+				}
+			}
+			kept = append(kept, item)
+		}
+		return kept
+	}
+	if rules, ok := route["rules"].([]any); ok {
+		route["rules"] = dropRules(rules)
+	}
+	if dns, ok := config["dns"].(map[string]any); ok {
+		if rules, ok := dns["rules"].([]any); ok {
+			if kept := dropRules(rules); len(kept) == 0 {
+				delete(dns, "rules")
+			} else {
+				dns["rules"] = kept
+			}
+		}
+	}
+	out, err = json.Marshal(config)
+	return out, err == nil, err
 }

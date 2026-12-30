@@ -32,6 +32,10 @@ const (
 	WarpSmart = "smart"
 )
 
+// DefaultDNSBootstrapServer is the direct bootstrap resolver used on
+// Android (see Settings.DNSBootstrapServer).
+const DefaultDNSBootstrapServer = "1.1.1.1"
+
 // Warning codes.
 const (
 	WarnWarpUDPUnsupported   = "warp_udp_unsupported"
@@ -135,9 +139,23 @@ type Settings struct {
 	DisableMixed bool   `json:"disable_mixed,omitempty"`
 	LogLevel     string `json:"log_level,omitempty"`
 	// CacheFilePath is sing-box's cache_file location (rule-set cache,
-	// selector persistence). Empty = sing-box default (cache.db in cwd);
-	// apps should set it to their private storage directory.
+	// selector persistence). Empty disables cache_file entirely: the
+	// sing-box default (cache.db in the process cwd) is unwritable for
+	// an Android app process (cwd is "/"), and a cache_file open
+	// failure is fatal at instance start, so defaulting to it made
+	// every Android start fail behind an established TUN. Apps that
+	// want the rule-set cache must pass an absolute path inside their
+	// private storage.
 	CacheFilePath string `json:"cache_file_path,omitempty"`
+
+	// DNSBootstrapServer is the plain DNS server (IP literal) used for
+	// the direct "dns-local" resolver on Android, where sing-box's
+	// type=local transport cannot work: it reads /etc/resolv.conf,
+	// which does not exist on Android, and falls back to 127.0.0.1:53
+	// where nothing listens. That resolver is also the route
+	// default_domain_resolver, so every outbound dial to a node
+	// hostname failed to resolve. Empty = DefaultDNSBootstrapServer.
+	DNSBootstrapServer string `json:"dns_bootstrap_server,omitempty"`
 
 	URLTestURL       string `json:"urltest_url,omitempty"`
 	URLTestInterval  string `json:"urltest_interval,omitempty"`
@@ -255,6 +273,11 @@ func Build(s Settings) (Result, error) {
 	if mode != ModeManual && mode != ModeAutopilot {
 		return Result{}, errf("invalid_mode", "mode must be manual or autopilot")
 	}
+	// Restore credentials/transport/TLS from Raw URIs for stub nodes
+	// (name/protocol/server/port only); see parser.Node.Hydrated.
+	for i := range s.Nodes {
+		s.Nodes[i] = s.Nodes[i].Hydrated()
+	}
 	tags := NodeTagsFor(s.Nodes)
 	var warnings []Warning
 
@@ -362,9 +385,11 @@ func Build(s Settings) (Result, error) {
 		"inbounds":  buildInbounds(s),
 		"outbounds": outbounds,
 		"route":     buildRoute(s, activeTag, finalTag, warpMode),
-		"experimental": map[string]any{
+	}
+	if s.CacheFilePath != "" {
+		config["experimental"] = map[string]any{
 			"cache_file": cacheFileObject(s),
-		},
+		}
 	}
 	if len(endpoints) > 0 {
 		config["endpoints"] = endpoints
@@ -503,7 +528,16 @@ func buildInbounds(s Settings) []any {
 		if s.Gaming {
 			mtu = 1280
 		} else if mtu == 0 {
-			mtu = 9000
+			// Android VpnService.Builder and iOS NetworkExtension TUNs
+			// are real interfaces with a 1500 MTU; the desktop 9000
+			// default makes the stack emit packets the platform TUN
+			// drops. The Android service also caps its Builder MTU at
+			// 1500, so config and interface must agree here.
+			if s.Platform == "android" || s.Platform == "ios" {
+				mtu = 1500
+			} else {
+				mtu = 9000
+			}
 		}
 		stack := s.TUN.Stack
 		if stack == "" {
@@ -522,6 +556,15 @@ func buildInbounds(s Settings) []any {
 			"auto_route":   boolOr(s.TUN.AutoRoute, true),
 			"strict_route": boolOr(s.TUN.StrictRoute, true),
 			"stack":        stack,
+			// Explicit hijack mode: sing-box only derives the TUN DNS
+			// hijack addresses (next address after each TUN address,
+			// e.g. 172.19.0.2) when dns_mode is hijack or auto_route
+			// is on. On Android routes belong to VpnService.Builder,
+			// so auto_route may be turned off there; DNS hijack must
+			// not silently turn off with it. The Android service
+			// advertises exactly those hijack addresses as the VPN
+			// DNS servers.
+			"dns_mode": "hijack",
 		}
 		if s.TUN.InterfaceName != "" {
 			tun["interface_name"] = s.TUN.InterfaceName
@@ -534,7 +577,12 @@ func buildInbounds(s Settings) []any {
 		}
 		inbounds = append(inbounds, tun)
 	}
-	if !s.DisableMixed {
+	// The mixed (socks/http) inbound is a desktop convenience. On
+	// Android/iOS it only adds a localhost proxy other apps can use
+	// and a listen-port bind that can fail instance start, so mobile
+	// platforms get it only when a port is explicitly requested.
+	mobile := s.Platform == "android" || s.Platform == "ios"
+	if !s.DisableMixed && (!mobile || s.MixedPort != 0) {
 		port := s.MixedPort
 		if port == 0 {
 			port = 2080
@@ -557,7 +605,7 @@ func buildDNS(s Settings, activeTag, finalTag string) map[string]any {
 			"type": "https", "tag": "dns-remote", "server": "1.1.1.1",
 			"path": "/dns-query", "detour": remoteDetour,
 		},
-		map[string]any{"type": "local", "tag": "dns-local", "detour": "direct"},
+		localDNSServer(s),
 	}
 	var rules []any
 	if s.Routing.BypassIran {
@@ -577,6 +625,34 @@ func buildDNS(s Settings, activeTag, finalTag string) map[string]any {
 		dns["rules"] = rules
 	}
 	return dns
+}
+
+// localDNSServer is the direct (non-proxied) resolver: it resolves
+// node hostnames for outbound dials (route.default_domain_resolver)
+// and direct-routed domains. On Android it must be an explicit UDP
+// server — sing-box's type=local reads /etc/resolv.conf, which Android
+// does not have, and falls back to a dead 127.0.0.1:53. With no
+// detour the transport uses the direct system dialer, and the socket
+// is protected/excluded from the TUN, so this never loops into the
+// tunnel it bootstraps. Other platforms keep
+// type=local so the OS resolver (and its search domains) is honoured.
+func localDNSServer(s Settings) map[string]any {
+	if s.Platform == "android" {
+		server := s.DNSBootstrapServer
+		if net.ParseIP(server) == nil {
+			server = DefaultDNSBootstrapServer
+		}
+		// No detour field: a DNS server without detour uses sing-box's
+		// default (direct system) dialer, which is what we want.
+		// detour: "direct" is actively rejected by sing-box 1.14
+		// ("detour to an empty direct outbound makes no sense") when
+		// the transport initializes — for UDP at instance start, for
+		// local lazily on first exchange.
+		return map[string]any{
+			"type": "udp", "tag": "dns-local", "server": server,
+		}
+	}
+	return map[string]any{"type": "local", "tag": "dns-local"}
 }
 
 const (
