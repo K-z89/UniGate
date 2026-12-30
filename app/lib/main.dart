@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'core/crash_log.dart';
 import 'core/providers.dart';
 import 'platform/app_tray.dart';
 import 'features/home/home_screen.dart';
@@ -13,18 +16,42 @@ import 'features/settings/settings_screen.dart';
 import 'l10n/app_strings.dart';
 
 void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-    sqfliteFfiInit();
-    databaseFactory = databaseFactoryFfi;
-  }
-  final container = ProviderContainer();
-  if (Platform.isWindows) {
-    _initTray(container);
-  }
-  runApp(
-    UncontrolledProviderScope(container: container, child: const UniGateApp()),
-  );
+  // Zone guard + framework/platform error hooks: uncaught async errors
+  // used to vanish (or kill the Windows app silently). They now land in
+  // the diagnostics log and crash.log (redacted) and the app keeps
+  // running where it safely can.
+  runZonedGuarded<void>(() {
+    WidgetsFlutterBinding.ensureInitialized();
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+    }
+    final container = ProviderContainer();
+    void record(Object error, StackTrace? stack) {
+      container.read(diagnosticsLogProvider).add('uncaught error: $error');
+      unawaited(appendCrashLog('uncaught error: $error', stack));
+    }
+
+    FlutterError.onError = (details) {
+      FlutterError.presentError(details);
+      record(details.exception, details.stack);
+    };
+    ui.PlatformDispatcher.instance.onError = (error, stack) {
+      record(error, stack);
+      return true;
+    };
+    if (Platform.isWindows) {
+      _initTray(container);
+    }
+    runApp(
+      UncontrolledProviderScope(
+        container: container,
+        child: const UniGateApp(),
+      ),
+    );
+  }, (error, stack) {
+    unawaited(appendCrashLog('zone error: $error', stack));
+  });
 }
 
 AppTray? _tray;
@@ -114,20 +141,67 @@ class _UniGateAppState extends ConsumerState<UniGateApp>
     if (mounted) setState(() {});
   }
 
+  ThemeData _theme(Brightness brightness) {
+    const seed = Color(0xFF0E7C86);
+    final scheme = ColorScheme.fromSeed(
+      seedColor: seed,
+      brightness: brightness,
+    );
+    // One place for spacing / touch targets so screens stay
+    // consistent: 48dp minimum targets, floating snackbars that
+    // clear the bottom navigation, uniform card shape.
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: scheme,
+      visualDensity: VisualDensity.standard,
+      cardTheme: CardThemeData(
+        margin: const EdgeInsets.symmetric(vertical: 4),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: IconButton.styleFrom(minimumSize: const Size(48, 48)),
+      ),
+      chipTheme: const ChipThemeData(
+        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      ),
+      listTileTheme: const ListTileThemeData(minTileHeight: 56),
+      snackBarTheme: const SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+      ),
+      inputDecorationTheme: const InputDecorationTheme(
+        border: OutlineInputBorder(),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(settingsProvider);
-    final themeMode = switch (settings.themeMode) {
+    // Only theme/locale rebuild the whole app; watching all of
+    // settings rebuilt MaterialApp on every toggle/slider save.
+    final appearance = ref.watch(
+      settingsProvider.select((s) => (s.themeMode, s.localeChoice)),
+    );
+    final themeMode = switch (appearance.$1) {
       'dark' => ThemeMode.dark,
       'light' => ThemeMode.light,
       _ => ThemeMode.system,
     };
-    const seed = Color(0xFF0E7C86);
     return MaterialApp(
       title: 'UniGate',
       debugShowCheckedModeBanner: false,
       locale: resolveAppLocale(
-        settings.localeChoice,
+        appearance.$2,
         WidgetsBinding.instance.platformDispatcher.locales,
       ),
       supportedLocales: AppStrings.supportedLocales,
@@ -138,20 +212,8 @@ class _UniGateAppState extends ConsumerState<UniGateApp>
         GlobalCupertinoLocalizations.delegate,
       ],
       themeMode: themeMode,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          brightness: Brightness.light,
-        ),
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          brightness: Brightness.dark,
-        ),
-      ),
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
       home: const AppShell(),
     );
   }
@@ -167,23 +229,50 @@ class AppShell extends ConsumerStatefulWidget {
 class _AppShellState extends ConsumerState<AppShell> {
   int _index = 0;
 
+  // Screens are built lazily on first visit instead of all three at
+  // startup: IndexedStack previously constructed Home + Profiles +
+  // Settings (and their provider watches) before the first frame.
+  final Set<int> _visited = <int>{0};
+
   @override
   Widget build(BuildContext context) {
     // Keep the subscription auto-update scheduler alive for the session.
     ref.watch(subscriptionSchedulerProvider);
     final strings = AppStrings.of(context);
+    // Settings load/save failures used to vanish into the log.
+    ref.listen<String?>(settingsErrorProvider, (_, error) {
+      if (error == null) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text('${strings.settingsSaveFailed} $error')),
+        );
+      ref.read(settingsErrorProvider.notifier).state = null;
+    });
     return Scaffold(
       body: IndexedStack(
         index: _index,
-        children: const <Widget>[
-          HomeScreen(),
-          ProfilesScreen(),
-          SettingsScreen(),
+        children: <Widget>[
+          if (_visited.contains(0))
+            const HomeScreen()
+          else
+            const SizedBox.shrink(),
+          if (_visited.contains(1))
+            const ProfilesScreen()
+          else
+            const SizedBox.shrink(),
+          if (_visited.contains(2))
+            const SettingsScreen()
+          else
+            const SizedBox.shrink(),
         ],
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
-        onDestinationSelected: (index) => setState(() => _index = index),
+        onDestinationSelected: (index) => setState(() {
+          _index = index;
+          _visited.add(index);
+        }),
         destinations: <NavigationDestination>[
           NavigationDestination(
             icon: const Icon(Icons.home_outlined),

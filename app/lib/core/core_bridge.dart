@@ -1,20 +1,26 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
 import 'dart:io';
 
-import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
-import 'package:path/path.dart' as p;
 
+import 'ffi_worker.dart';
 import 'models.dart';
+
+export 'ffi_worker.dart' show CoreWorkerEntry, CoreWorkerInit;
 
 enum ProbeKind { tcp, real, gaming }
 
 class CoreUnavailableException implements Exception {
-  const CoreUnavailableException(this.code, this.message);
+  const CoreUnavailableException(this.code, this.message, {this.diagnostics});
 
   final String code;
   final String message;
+
+  /// Connect step diagnostics from the platform layer (stage timings
+  /// and the stuck/failed step), when available. Surfaced verbatim
+  /// in the Diagnostics log; contains no secrets.
+  final String? diagnostics;
 
   @override
   String toString() => 'CoreUnavailable($code): $message';
@@ -187,12 +193,22 @@ class CoreStatus {
     this.engineReady = false,
     this.activeTag,
     this.since,
+    this.lastStartMs,
+    this.lastStartDegraded = false,
+    this.lastErrorCode,
+    this.lastError,
   });
 
   final bool running;
   final bool engineReady;
   final String? activeTag;
   final DateTime? since;
+
+  /// Connect diagnostics from the core's last start attempt.
+  final int? lastStartMs;
+  final bool lastStartDegraded;
+  final String? lastErrorCode;
+  final String? lastError;
 
   factory CoreStatus.fromJson(Map<String, dynamic> json) {
     final since = json['started_at'] ?? json['since'];
@@ -206,6 +222,10 @@ class CoreStatus {
           : since is String
               ? DateTime.tryParse(since)
               : null,
+      lastStartMs: (json['last_start_ms'] as num?)?.toInt(),
+      lastStartDegraded: json['last_start_degraded'] as bool? ?? false,
+      lastErrorCode: json['last_error_code'] as String?,
+      lastError: json['last_error'] as String?,
     );
   }
 }
@@ -293,10 +313,26 @@ class CoreStats {
   }
 }
 
+/// Optional capability: probe in chunks, reporting each chunk's results
+/// as they land so the UI updates progressively instead of waiting for
+/// the slowest node in the whole list. Implemented by the desktop FFI
+/// bridge; the Android MethodChannel bridge deliberately does not
+/// implement it (its handler already offloads natively), and callers
+/// fall back to [CoreBridge.probe].
+abstract class ChunkedProbeBridge {
+  Future<List<ProbeResult>> probeChunked(
+    List<Map<String, dynamic>> nodes,
+    ProbeKind kind, {
+    required void Function(List<ProbeResult> chunkResults) onProgress,
+  });
+}
+
 abstract class CoreBridge {
   Future<ImportResult> parseImport(String raw);
   Future<BuildConfigResult> buildConfig(Map<String, dynamic> settings);
-  Future<void> start(String configJson);
+  /// Starts the core; returns platform connect diagnostics (stage
+  /// timings) when the platform provides them.
+  Future<String?> start(String configJson);
   Future<void> stop();
   Future<void> switchNode(String tag);
   Future<CoreStatus> status();
@@ -432,7 +468,11 @@ class MethodChannelCoreBridge implements CoreBridge {
         'Native core bridge is not registered on this platform/build.',
       );
     } on PlatformException catch (e) {
-      throw CoreUnavailableException(e.code, e.message ?? e.code);
+      throw CoreUnavailableException(
+        e.code,
+        e.message ?? e.code,
+        diagnostics: e.details is String ? e.details as String : null,
+      );
     }
   }
 
@@ -454,10 +494,14 @@ class MethodChannelCoreBridge implements CoreBridge {
   }
 
   @override
-  Future<void> start(String configJson) async {
-    decodeCoreEnvelope(
-      await _invoke('start', <String, dynamic>{'configJson': configJson}),
-    );
+  Future<String?> start(String configJson) async {
+    final result =
+        await _invoke('start', <String, dynamic>{'configJson': configJson});
+    // Android returns the connect step diagnostics string; older
+    // shims return an envelope/null.
+    if (result is String && result.isNotEmpty) return result;
+    decodeCoreEnvelope(result);
+    return null;
   }
 
   @override
@@ -497,153 +541,95 @@ class MethodChannelCoreBridge implements CoreBridge {
       coreDataMap(await _invoke('registerWarp'));
 }
 
-typedef _UniGateUnaryNative = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _UniGateUnary = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _UniGateNullaryNative = Pointer<Utf8> Function();
-typedef _UniGateNullary = Pointer<Utf8> Function();
-typedef _UniGateFreeNative = Void Function(Pointer<Utf8>);
-typedef _UniGateFree = void Function(Pointer<Utf8>);
+/// Per-operation timeouts for the FFI worker. Generous on purpose: a
+/// timeout kills and respawns the worker isolate, and killing it while
+/// a call holds a Go mutex is the one unrecoverable-ish path, so these
+/// only fire when the core is genuinely wedged.
+class CoreTimeouts {
+  const CoreTimeouts({
+    this.parseImport = const Duration(seconds: 90),
+    this.buildConfig = const Duration(seconds: 20),
+    this.start = const Duration(seconds: 45),
+    this.stop = const Duration(seconds: 20),
+    this.switchNode = const Duration(seconds: 15),
+    this.status = const Duration(seconds: 5),
+    this.probeChunk = const Duration(seconds: 60),
+    this.stats = const Duration(seconds: 3),
+    this.registerWarp = const Duration(seconds: 90),
+  });
+
+  final Duration parseImport;
+  final Duration buildConfig;
+  final Duration start;
+  final Duration stop;
+  final Duration switchNode;
+  final Duration status;
+  final Duration probeChunk;
+  final Duration stats;
+  final Duration registerWarp;
+}
 
 /// Desktop bridge over the Go c-shared library (`core/cmd/unigate-core`,
-/// `UniGate*` exports returning heap-allocated JSON-envelope C strings that
-/// must be released with `UniGateFree`).
+/// `UniGate*` exports), executed in a dedicated long-lived worker
+/// isolate (see ffi_worker.dart). No FFI call ever runs on the UI
+/// isolate; requests are id-correlated, each op has a timeout, and a
+/// timeout/crash abandons and respawns the worker. Engine state lives
+/// in the DLL's process-wide globals, so respawn reattaches to the
+/// running engine instead of resetting it.
 ///
-/// Library lookup order: explicit [libraryPath], then next to the
-/// executable (`unigate.dll` / `unigate_core.dll` on Windows,
-/// `libunigate.so` / `libunigate_core.so` on Linux,
-/// `libunigate.dylib` / `libunigate_core.dylib` on macOS), then the bare
-/// library name via the OS loader. A missing library yields a structured
-/// `dll_missing` error; a library without the expected exports yields
-/// `core_unavailable`.
-///
-/// Calls are synchronous FFI calls wrapped in futures. Long calls (probe,
-/// subscription fetch inside parseImport, WARP registration) therefore block
-/// the calling isolate for their duration; this matches the gomobile
-/// behaviour on Android where the MethodChannel handler offloads to a
-/// background executor instead.
-class FfiCoreBridge implements CoreBridge {
-  FfiCoreBridge({String? libraryPath, String? executableDir})
-      : _libraryPath = libraryPath,
-        _executableDir = executableDir;
+/// Library lookup (inside the worker): explicit [libraryPath], then
+/// next to the executable (`unigate.dll` / `unigate_core.dll` on
+/// Windows, `libunigate.so` / `libunigate_core.so` on Linux,
+/// `libunigate.dylib` / `libunigate_core.dylib` on macOS), then the
+/// bare library name via the OS loader. Missing file => `dll_missing`;
+/// present but unloadable => `dll_load_failed`; missing exports
+/// (validated up front, including `UniGateFree`) => `core_unavailable`.
+class FfiCoreBridge implements CoreBridge, ChunkedProbeBridge {
+  FfiCoreBridge({
+    String? libraryPath,
+    String? executableDir,
+    CoreWorkerEntry? workerEntry,
+    Object? workerArg,
+    this.timeouts = const CoreTimeouts(),
+    this.probeChunkSize = 16,
+  }) : _worker = CoreWorkerClient(
+          entry: workerEntry ?? ffiCoreWorkerMain,
+          libraryPath: libraryPath,
+          executableDir: executableDir,
+          workerArg: workerArg,
+        );
 
-  final String? _libraryPath;
-  final String? _executableDir;
-  DynamicLibrary? _library;
-  _UniGateFree? _free;
+  final CoreWorkerClient _worker;
+  final CoreTimeouts timeouts;
 
-  static List<String> libraryFileNames() {
-    if (Platform.isWindows) return <String>['unigate.dll', 'unigate_core.dll'];
-    if (Platform.isMacOS) {
-      return <String>['libunigate.dylib', 'libunigate_core.dylib'];
-    }
-    return <String>['libunigate.so', 'libunigate_core.so'];
-  }
+  /// Nodes per probe request. Small enough that a stats/status call
+  /// queued between chunks waits at most one chunk, large enough that
+  /// per-request overhead stays negligible.
+  final int probeChunkSize;
 
-  List<String> _candidates() {
-    final explicit = _libraryPath;
-    if (explicit != null && explicit.isNotEmpty) return <String>[explicit];
-    final names = libraryFileNames();
-    final exeDir = _executableDir ?? p.dirname(Platform.resolvedExecutable);
-    return <String>[
-      for (final name in names) p.join(exeDir, name),
-      ...names,
-    ];
-  }
+  Future<CoreStats>? _statsInFlight;
 
-  DynamicLibrary _load() {
-    final existing = _library;
-    if (existing != null) return existing;
-    final candidates = _candidates();
-    for (final candidate in candidates) {
-      try {
-        final library = DynamicLibrary.open(candidate);
-        _library = library;
-        return library;
-      } on Object {
-        continue;
-      }
-    }
-    throw CoreUnavailableException(
-      'dll_missing',
-      'Native core library was not found (looked for '
-          '${candidates.join(', ')}). Build it with '
-          'scripts/build_windows_core.ps1 (Windows) or '
-          'scripts/build-core.sh shared, and place it next to the app '
-          'executable.',
-    );
-  }
+  /// Diagnostic/test visibility into worker respawns.
+  int get workerSpawnCount => _worker.spawnCount;
 
-  T _lookup<T>(String symbol, T Function(DynamicLibrary library) resolve) {
+  static List<String> libraryFileNames() => coreLibraryFileNames();
+
+  void dispose() => _worker.dispose();
+
+  Future<Object?> _call(String op, String? arg, Duration timeout) async {
     try {
-      return resolve(_load());
-    } on ArgumentError {
-      throw CoreUnavailableException(
-        'core_unavailable',
-        'Native core library does not export $symbol; rebuild the core '
-            'with -tags "unigate_cshared unigate_desktop with_singbox '
-            'with_quic with_wireguard with_utls".',
-      );
+      return await _worker.call(op, arg, timeout: timeout);
+    } on CoreWorkerException catch (e) {
+      throw CoreUnavailableException(e.code, e.message);
     }
   }
 
-  _UniGateUnary _unary(String symbol) => _lookup<_UniGateUnary>(
-        symbol,
-        (library) =>
-            library.lookupFunction<_UniGateUnaryNative, _UniGateUnary>(symbol),
-      );
-
-  _UniGateNullary _nullary(String symbol) => _lookup<_UniGateNullary>(
-        symbol,
-        (library) => library
-            .lookupFunction<_UniGateNullaryNative, _UniGateNullary>(symbol),
-      );
-
-  String _takeString(Pointer<Utf8> pointer) {
-    if (pointer == nullptr) {
-      throw const CoreUnavailableException(
-        'bad_response',
-        'Core returned a null string.',
-      );
-    }
-    try {
-      return pointer.toDartString();
-    } finally {
-      _free ??= _lookup<_UniGateFree>(
-        'UniGateFree',
-        (library) => library.lookupFunction<_UniGateFreeNative, _UniGateFree>(
-          'UniGateFree',
-        ),
-      );
-      _free!(pointer);
-    }
-  }
-
-  Object? _callUnary(String symbol, String argument) {
-    final fn = _unary(symbol);
-    final nativeArgument = argument.toNativeUtf8();
-    try {
-      return decodeCoreEnvelope(_takeString(fn(nativeArgument)));
-    } finally {
-      calloc.free(nativeArgument);
-    }
-  }
-
-  Object? _callNullary(String symbol) {
-    final fn = _nullary(symbol);
-    return decodeCoreEnvelope(_takeString(fn()));
-  }
-
-  Map<String, dynamic> _callUnaryMap(String symbol, String argument) {
-    final data = _callUnary(symbol, argument);
-    if (data is Map) return data.map((k, v) => MapEntry('$k', v));
-    throw const CoreUnavailableException(
-      'bad_response',
-      'Core returned a non-object JSON payload.',
-    );
-  }
-
-  Map<String, dynamic> _callNullaryMap(String symbol) {
-    final data = _callNullary(symbol);
+  Future<Map<String, dynamic>> _callMap(
+    String op,
+    String? arg,
+    Duration timeout,
+  ) async {
+    final data = await _call(op, arg, timeout);
     if (data is Map) return data.map((k, v) => MapEntry('$k', v));
     throw const CoreUnavailableException(
       'bad_response',
@@ -652,56 +638,107 @@ class FfiCoreBridge implements CoreBridge {
   }
 
   @override
-  Future<ImportResult> parseImport(String raw) async =>
-      ImportResult.fromJson(_callUnaryMap('UniGateParseImportJSON', raw));
+  Future<ImportResult> parseImport(String raw) async => ImportResult.fromJson(
+        await _callMap('parseImport', raw, timeouts.parseImport),
+      );
 
   @override
   Future<BuildConfigResult> buildConfig(
     Map<String, dynamic> settings,
   ) async =>
       BuildConfigResult.fromJson(
-        _callUnaryMap('UniGateBuildConfigJSON', jsonEncode(settings)),
+        await _callMap(
+          'buildConfig',
+          jsonEncode(settings),
+          timeouts.buildConfig,
+        ),
       );
 
   @override
-  Future<void> start(String configJson) async {
-    _callUnary('UniGateStart', configJson);
+  Future<String?> start(String configJson) async {
+    final data = await _call('start', configJson, timeouts.start);
+    if (data is Map) {
+      final status =
+          CoreStatus.fromJson(data.map((k, v) => MapEntry('$k', v)));
+      return 'core_start_ms=${status.lastStartMs} '
+          'degraded=${status.lastStartDegraded}';
+    }
+    return null;
   }
 
   @override
   Future<void> stop() async {
-    _callNullary('UniGateStop');
+    await _call('stop', null, timeouts.stop);
   }
 
   @override
   Future<void> switchNode(String tag) async {
-    _callUnary('UniGateSwitchNode', tag);
+    await _call('switchNode', tag, timeouts.switchNode);
   }
 
   @override
-  Future<CoreStatus> status() async =>
-      CoreStatus.fromJson(_callNullaryMap('UniGateStatusJSON'));
+  Future<CoreStatus> status() async => CoreStatus.fromJson(
+        await _callMap('status', null, timeouts.status),
+      );
 
   @override
   Future<List<ProbeResult>> probe(
     List<Map<String, dynamic>> nodes,
     ProbeKind kind,
-  ) async {
-    final payload = jsonEncode(<String, dynamic>{
-      'mode': kind.name,
-      'nodes': nodes,
-    });
-    final data = _callUnary('UniGateProbeJSON', payload);
-    return parseProbeResults(data, nodes);
+  ) =>
+      probeChunked(nodes, kind, onProgress: (_) {});
+
+  /// Sends one chunk at a time and reports each chunk as it lands.
+  /// Sequential chunks (not all queued at once) are what let stats and
+  /// status calls interleave between chunks instead of waiting behind
+  /// the entire probe list in the worker's FIFO.
+  @override
+  Future<List<ProbeResult>> probeChunked(
+    List<Map<String, dynamic>> nodes,
+    ProbeKind kind, {
+    required void Function(List<ProbeResult> chunkResults) onProgress,
+  }) async {
+    final all = <ProbeResult>[];
+    final size = probeChunkSize < 1 ? 1 : probeChunkSize;
+    for (var i = 0; i < nodes.length; i += size) {
+      final end = i + size > nodes.length ? nodes.length : i + size;
+      final chunk = nodes.sublist(i, end);
+      final payload = jsonEncode(<String, dynamic>{
+        'mode': kind.name,
+        'nodes': chunk,
+      });
+      final data = await _call('probe', payload, timeouts.probeChunk);
+      final results = parseProbeResults(data, chunk);
+      all.addAll(results);
+      onProgress(results);
+    }
+    return all;
+  }
+
+  /// Coalesced: concurrent callers (1s UI poll + session-traffic flush)
+  /// share one worker request instead of queueing duplicates behind
+  /// long operations.
+  @override
+  Future<CoreStats> stats() {
+    final inFlight = _statsInFlight;
+    if (inFlight != null) return inFlight;
+    late final Future<CoreStats> future;
+    future = () async {
+      try {
+        return CoreStats.fromJson(
+          await _callMap('stats', null, timeouts.stats),
+        );
+      } finally {
+        if (identical(_statsInFlight, future)) _statsInFlight = null;
+      }
+    }();
+    _statsInFlight = future;
+    return future;
   }
 
   @override
-  Future<CoreStats> stats() async =>
-      CoreStats.fromJson(_callNullaryMap('UniGateStatsJSON'));
-
-  @override
-  Future<Map<String, dynamic>> registerWarp() async =>
-      _callUnaryMap('UniGateRegisterWarpJSON', '');
+  Future<Map<String, dynamic>> registerWarp() =>
+      _callMap('registerWarp', '', timeouts.registerWarp);
 }
 
 CoreBridge createDefaultBridge() {

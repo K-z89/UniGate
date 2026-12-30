@@ -47,7 +47,7 @@ object CoreEngine {
 
     fun version(): String = unavailable()
 
-    fun startTun(fd: Int, configJson: String, protector: (Long) -> Boolean) {
+    fun startTun(fd: Int, configJson: String, protector: (Long) -> Boolean): String {
         unavailable()
     }
 

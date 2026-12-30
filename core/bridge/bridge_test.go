@@ -417,3 +417,36 @@ func TestBridgeStopWaitsForInFlightStart(t *testing.T) {
 		t.Fatal("engine should be stopped after Stop waited out the start")
 	}
 }
+
+type failingEngine struct{ err error }
+
+func (f failingEngine) Start(context.Context, []byte) error { return f.err }
+func (f failingEngine) Stop() error                         { return nil }
+func (f failingEngine) SwitchNode(string) error             { return nil }
+func (f failingEngine) LastStartDegraded() bool             { return false }
+
+// TestBridgeStartErrorStructuredAndRecorded: engine failures surface
+// with a stable code (not internal_error) and are recorded in Status
+// for connect diagnostics.
+func TestBridgeStartErrorStructuredAndRecorded(t *testing.T) {
+	config := []byte(`{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`)
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{errors.New("creating sing-box instance: create network monitor: netlink banned"), "core_start_failed"},
+		{errors.New("core_start_timeout: sing-box start did not finish"), "core_start_timeout"},
+		{errors.New("already_running: sing-box engine already running"), "already_running"},
+	} {
+		b := New(failingEngine{err: tc.err})
+		err := b.Start(context.Background(), config)
+		var structured *Error
+		if !errors.As(err, &structured) || structured.Code != tc.code {
+			t.Fatalf("err %v: want code %s, got %v", tc.err, tc.code, err)
+		}
+		st := b.Status()
+		if st.Running || st.LastErrorCode != tc.code || st.LastError == "" {
+			t.Fatalf("status diagnostics not recorded: %+v", st)
+		}
+	}
+}

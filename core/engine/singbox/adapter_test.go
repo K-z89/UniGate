@@ -476,3 +476,164 @@ func TestAndroidShapedConfigStartsInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestPlatformMonitorSkipsNetlink is the v0.1.1 Android regression:
+// normalizeTunConfig forces auto_detect_interface (so the protector
+// control applies), and sing-box then requires an interface monitor.
+// Without a platform monitor it builds a netlink one, which Android
+// bans for app uids, and instance creation fails fatally. The
+// platform must claim the monitor and its Start must succeed.
+func TestPlatformMonitorSkipsNetlink(t *testing.T) {
+	platform, err := newTunPlatform(42, func(int) bool { return true })
+	if err != nil {
+		t.Skipf("tun fd platform unsupported here: %v", err)
+	}
+	if !platform.UsePlatformDefaultInterfaceMonitor() {
+		t.Fatal("platform must provide the default interface monitor; " +
+			"otherwise sing-box creates a netlink monitor that Android bans")
+	}
+	monitor := platform.CreateDefaultInterfaceMonitor(nil)
+	if monitor == nil {
+		t.Fatal("platform monitor is nil")
+	}
+	if err := monitor.Start(); err != nil {
+		t.Fatalf("monitor Start must not fail (fatal at instance start): %v", err)
+	}
+	if err := monitor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if monitor.DefaultInterface() != nil {
+		t.Fatal("stub monitor must not invent a default interface")
+	}
+	monitor.RegisterMyInterface("tun0")
+	if got := monitor.MyInterfaces(); len(got) != 1 || got[0] != "tun0" {
+		t.Fatalf("MyInterfaces = %v", got)
+	}
+}
+
+// TestAutoDetectStartAppliesProtector starts a real instance the way
+// Android does (auto_detect_interface + platform protector, no tun
+// inbound on the test host) and proves outbound dials pass through
+// the protector instead of failing instance creation.
+func TestAutoDetectStartAppliesProtector(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	protected := make(chan int, 16)
+	platform, err := newProtectorPlatform(func(fd int) bool {
+		select {
+		case protected <- fd:
+		default:
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if platform == nil {
+		t.Skip("protector platform unsupported here (desktop uses native auto-detect)")
+	}
+	config := fmt.Sprintf(`{
+		"log": {"level": "error", "timestamp": false},
+		"dns": {"servers": [{"type": "udp", "tag": "dns-local", "server": "1.1.1.1"}], "final": "dns-local"},
+		"inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": %d}],
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct", "auto_detect_interface": true, "default_domain_resolver": "dns-local"}
+	}`, mixedPort)
+	engine := New()
+	if err := engine.start(context.Background(), []byte(config), platform); err != nil {
+		t.Fatalf("auto_detect + platform protector start failed: %v", err)
+	}
+	defer engine.Stop()
+
+	proxyURL := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", mixedPort)}
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   15 * time.Second,
+	}
+	resp, err := client.Get(target.URL + "/generate_204")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	select {
+	case fd := <-protected:
+		if fd < 0 {
+			t.Fatalf("protector called with bad fd %d", fd)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("protector was never applied to the outbound dial")
+	}
+}
+
+// TestHangingRuleSetStartDegradesBounded: a remote rule-set whose
+// download blackholes must not hang start forever. The first attempt
+// times out at ruleSetStartTimeout, then start retries without the
+// rule-sets and succeeds degraded, well inside the caller deadline.
+func TestHangingRuleSetStartDegradesBounded(t *testing.T) {
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer hang.Close()
+
+	old := ruleSetStartTimeout
+	ruleSetStartTimeout = 500 * time.Millisecond
+	defer func() { ruleSetStartTimeout = old }()
+
+	config := fmt.Sprintf(`{
+		"log": {"level": "error", "timestamp": false},
+		"dns": {"servers": [{"type": "udp", "tag": "dns-local", "server": "1.1.1.1"}], "final": "dns-local"},
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {
+			"final": "direct",
+			"default_domain_resolver": "dns-local",
+			"rules": [{"rule_set": ["hang"], "outbound": "direct"}],
+			"rule_set": [{"type": "remote", "tag": "hang", "format": "binary",
+				"url": "%s/hang.srs", "download_detour": "direct", "update_interval": "24h"}]
+		}
+	}`, hang.URL)
+	engine := New()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	started := time.Now()
+	if err := engine.Start(ctx, []byte(config)); err != nil {
+		t.Fatalf("hanging rule-set start should degrade, got: %v", err)
+	}
+	defer engine.Stop()
+	if elapsed := time.Since(started); elapsed > 15*time.Second {
+		t.Fatalf("degraded start took %v, want bounded", elapsed)
+	}
+	if !engine.LastStartDegraded() {
+		t.Fatal("start should report degraded (rule-sets stripped)")
+	}
+}
+
+// TestNormalizeStripsAutoDetectWithoutProtector: a config-supplied
+// auto_detect_interface with no protector reintroduces the fatal
+// netlink monitor on Android, so normalization removes it.
+func TestNormalizeStripsAutoDetectWithoutProtector(t *testing.T) {
+	raw := []byte(`{
+		"inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "mtu": 1500}],
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"final": "direct", "auto_detect_interface": true}
+	}`)
+	out, err := normalizeTunConfig(raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(out, &config); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := config["route"].(map[string]any)["auto_detect_interface"]; has {
+		t.Fatal("auto_detect_interface must be stripped without a protector")
+	}
+}

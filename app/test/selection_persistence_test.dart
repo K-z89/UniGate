@@ -36,7 +36,7 @@ class _FakeBridge implements CoreBridge {
       const BuildConfigResult(config: '{}', warnings: <CoreWarning>[]);
 
   @override
-  Future<void> start(String configJson) async {}
+  Future<String?> start(String configJson) async => null;
 
   @override
   Future<void> stop() async {}
