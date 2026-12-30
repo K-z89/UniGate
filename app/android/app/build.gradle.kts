@@ -62,10 +62,13 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-        ndk {
-            // ABIs the gomobile AAR is built for (no x86).
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-        }
+        // No ndk.abiFilters here: AGP rejects it together with the
+        // splits.abi configuration that `flutter build apk
+        // --split-per-abi` sets ("Conflicting configuration ... in ndk
+        // abiFilters cannot be present when splits abi filters are
+        // set"). Split builds restrict ABIs themselves, and Flutter
+        // sets abiFilters automatically for non-split release builds.
+        // The gomobile AAR ships arm64-v8a, armeabi-v7a and x86_64.
     }
 
     signingConfigs {
