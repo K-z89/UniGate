@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'async_utils.dart';
 import 'clipboard_detect.dart';
 import 'core_bridge.dart';
 import 'database.dart';
@@ -20,11 +22,43 @@ final coreBridgeProvider = Provider<CoreBridge>((ref) => createDefaultBridge());
 final diagnosticsLogProvider =
     Provider<DiagnosticsLog>((ref) => DiagnosticsLog());
 
+/// Secure-storage concurrency for bulk import/probe/delete. High enough
+/// to hide per-call platform latency, low enough not to flood Windows
+/// Credential Manager with hundreds of simultaneous writes.
+const int secureStoreConcurrency = 8;
+
+/// compute() entry: JSON-encodes node secrets off the UI isolate.
+/// Each entry is either the full parser node Map or a raw URI string.
+List<String> encodeNodeSecrets(List<Object?> entries) => entries
+    .map((entry) => entry is Map ? jsonEncode(entry) : '${entry ?? ''}')
+    .toList();
+
+/// compute() entry: decodes stored node JSON documents off the UI
+/// isolate. Non-JSON entries (raw URIs) yield null.
+List<Map<String, dynamic>?> decodeStoredNodes(List<String> stored) =>
+    stored.map((raw) {
+      if (!raw.trimLeft().startsWith('{')) return null;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          return decoded.map((k, v) => MapEntry('$k', v));
+        }
+      } on FormatException {
+        // Keep the raw URI form.
+      }
+      return null;
+    }).toList();
+
 /// Whether persisted settings have finished loading. Until this is
 /// true the settings state is still the built-in defaults, and the UI
 /// must not present them as truth (that is how a Persian device
 /// flashed English and "no node selected" on startup).
 final settingsLoadedProvider = StateProvider<bool>((ref) => false);
+
+/// Last settings load/save failure, surfaced by the app shell as a
+/// snackbar instead of failing silently in the diagnostics log only.
+/// Cleared by the shell after it is shown.
+final settingsErrorProvider = StateProvider<String?>((ref) => null);
 
 class SettingsNotifier extends StateNotifier<AppSettings> {
   SettingsNotifier(this._ref) : super(const AppSettings()) {
@@ -43,6 +77,7 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
       state = await _ref.read(databaseProvider).loadSettings();
     } on Object catch (e) {
       _ref.read(diagnosticsLogProvider).add('settings load failed: $e');
+      _ref.read(settingsErrorProvider.notifier).state = '$e';
     } finally {
       _ref.read(settingsLoadedProvider.notifier).state = true;
     }
@@ -62,6 +97,7 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
         await _ref.read(databaseProvider).saveSettings(next);
       } on Object catch (e) {
         _ref.read(diagnosticsLogProvider).add('settings save failed: $e');
+        _ref.read(settingsErrorProvider.notifier).state = '$e';
       }
     });
     _queue = run.catchError((Object _) {});
@@ -90,12 +126,18 @@ class LibraryState {
     this.nodes = const <NodeProfile>[],
     this.mtproto = const <MtProtoProxy>[],
     this.loading = true,
+    this.loadError,
   });
 
   final List<Profile> profiles;
   final List<NodeProfile> nodes;
   final List<MtProtoProxy> mtproto;
   final bool loading;
+
+  /// Set when the library could not be read, so the UI can show an
+  /// error with retry instead of a misleading "no profiles" empty
+  /// state. Null on success.
+  final String? loadError;
 
   NodeProfile? nodeById(String? id) {
     for (final node in nodes) {
@@ -163,7 +205,13 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       await _reconcileSelection();
     } on Object catch (e) {
       _ref.read(diagnosticsLogProvider).add('library load failed: $e');
-      state = const LibraryState(loading: false);
+      state = LibraryState(
+        profiles: state.profiles,
+        nodes: state.nodes,
+        mtproto: state.mtproto,
+        loading: false,
+        loadError: '$e',
+      );
     }
   }
 
@@ -231,18 +279,19 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   Future<int> _storeChildren(String profileId, ImportResult result) async {
     final db = _ref.read(databaseProvider);
     final secure = _ref.read(secureStoreProvider);
+    final nodeRows = <NodeProfile>[];
+    final secretEntries = <Object?>[];
+    final secretKeys = <String>[];
     for (var i = 0; i < result.nodes.length; i++) {
       final node = result.nodes[i];
       final nodeId = node.id.isEmpty ? '$profileId-node-$i' : node.id;
       final secretKey = SecureStore.nodeRawKey(nodeId);
+      secretKeys.add(secretKey);
       // Store the full parser node JSON (credentials included) in secure
       // storage; nodes imported from Clash/sing-box JSON may have no raw
       // URI to re-parse at connect time.
-      await secure.write(
-        secretKey,
-        node.nodeJson.isNotEmpty ? jsonEncode(node.nodeJson) : node.raw,
-      );
-      await db.insertNode(
+      secretEntries.add(node.nodeJson.isNotEmpty ? node.nodeJson : node.raw);
+      nodeRows.add(
         NodeProfile(
           id: nodeId,
           profileId: profileId,
@@ -254,12 +303,14 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         ),
       );
     }
+    final proxyRows = <MtProtoProxy>[];
     for (var i = 0; i < result.mtproto.length; i++) {
       final proxy = result.mtproto[i];
       final proxyId = proxy.id.isEmpty ? '$profileId-mt-$i' : proxy.id;
       final secretKey = SecureStore.mtprotoSecretKey(proxyId);
-      await secure.write(secretKey, proxy.secret);
-      await db.insertMtProto(
+      secretKeys.add(secretKey);
+      secretEntries.add(proxy.secret);
+      proxyRows.add(
         MtProtoProxy(
           id: proxyId,
           profileId: profileId,
@@ -270,7 +321,21 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         ),
       );
     }
-    return result.nodes.length + result.mtproto.length;
+    // Large imports: encode secrets off the UI isolate, write them with
+    // bounded parallelism, then land every row in one SQLite
+    // transaction. Previously this was a serial secure.write +
+    // db.insert (fsync) per node on the UI isolate's event loop.
+    final secrets = secretEntries.length > 32
+        ? await compute(encodeNodeSecrets, secretEntries)
+        : encodeNodeSecrets(secretEntries);
+    await mapBounded<String, void>(
+      secretKeys,
+      secureStoreConcurrency,
+      (key, index) => secure.write(key, secrets[index]),
+    );
+    await db.insertProfileChildren(nodes: nodeRows, mtproto: proxyRows);
+    _ref.read(probeProvider.notifier).invalidateCache();
+    return nodeRows.length + proxyRows.length;
   }
 
   /// Re-fetches one subscription profile through the core (which performs
@@ -305,12 +370,17 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final settings = _ref.read(settingsProvider);
     final selectedBefore = state.nodeById(settings.activeNodeId);
     final db = _ref.read(databaseProvider);
-    for (final node in state.nodes.where((n) => n.profileId == profile.id)) {
-      await secure.delete(node.secretKey);
-    }
-    for (final proxy in state.mtproto.where((m) => m.profileId == profile.id)) {
-      await secure.delete(proxy.secretKey);
-    }
+    final staleKeys = <String>[
+      for (final node in state.nodes.where((n) => n.profileId == profile.id))
+        node.secretKey,
+      for (final proxy in state.mtproto.where((m) => m.profileId == profile.id))
+        proxy.secretKey,
+    ];
+    await mapBounded<String, void>(
+      staleKeys,
+      secureStoreConcurrency,
+      (key, _) => secure.delete(key),
+    );
     await db.deleteProfileChildren(profile.id);
     await _storeChildren(profile.id, result);
     final title = resolveImportedProfileTitle(
@@ -364,15 +434,20 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   Future<void> _deleteProfile(Profile profile) async {
     final db = _ref.read(databaseProvider);
     final secure = _ref.read(secureStoreProvider);
-    for (final node in state.nodes.where((n) => n.profileId == profile.id)) {
-      await secure.delete(node.secretKey);
-    }
-    for (final proxy in state.mtproto.where((m) => m.profileId == profile.id)) {
-      await secure.delete(proxy.secretKey);
-    }
-    final subKey = profile.subscriptionSecretKey;
-    if (subKey != null) await secure.delete(subKey);
+    final keys = <String>[
+      for (final node in state.nodes.where((n) => n.profileId == profile.id))
+        node.secretKey,
+      for (final proxy in state.mtproto.where((m) => m.profileId == profile.id))
+        proxy.secretKey,
+      if (profile.subscriptionSecretKey != null) profile.subscriptionSecretKey!,
+    ];
+    await mapBounded<String, void>(
+      keys,
+      secureStoreConcurrency,
+      (key, _) => secure.delete(key),
+    );
     await db.deleteProfile(profile.id);
+    _ref.read(probeProvider.notifier).invalidateCache();
     await _reload();
   }
 }
@@ -380,40 +455,82 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
 final libraryProvider =
     StateNotifierProvider<LibraryNotifier, LibraryState>(LibraryNotifier.new);
 
+/// What the connection is doing right now, so the UI can show
+/// "Finding the fastest node" / "Switching" / "Disconnecting"
+/// instead of labelling every busy moment "Connecting...".
+enum ConnectionPhase { idle, probing, connecting, switching, disconnecting }
+
+/// One-shot outcome the UI announces (snackbar / semantics) once.
+enum ConnectionNotice { none, connected, disconnected, cancelled }
+
 class ConnectionState {
   const ConnectionState({
     this.running = false,
     this.busy = false,
+    this.phase = ConnectionPhase.idle,
     this.activeTag,
     this.since,
     this.error,
     this.warnings = const <CoreWarning>[],
+    this.pendingNodeId,
+    this.pendingNodeName,
+    this.lastAttemptNodeId,
+    this.lastAttemptAutoPilot = false,
+    this.notice = ConnectionNotice.none,
   });
 
   final bool running;
   final bool busy;
+  final ConnectionPhase phase;
   final String? activeTag;
   final DateTime? since;
   final String? error;
   final List<CoreWarning> warnings;
 
+  /// Node a connect/switch attempt is targeting, for progress text.
+  final String? pendingNodeId;
+  final String? pendingNodeName;
+
+  /// Last attempted target, so the error banner's Retry repeats the
+  /// same attempt (same node, or Auto-Pilot) instead of guessing.
+  final String? lastAttemptNodeId;
+  final bool lastAttemptAutoPilot;
+  final ConnectionNotice notice;
+
+  bool get canCancel => busy && phase != ConnectionPhase.disconnecting;
+
   ConnectionState copyWith({
     bool? running,
     bool? busy,
+    ConnectionPhase? phase,
     String? activeTag,
     DateTime? since,
     String? error,
     List<CoreWarning>? warnings,
+    String? pendingNodeId,
+    String? pendingNodeName,
+    String? lastAttemptNodeId,
+    bool? lastAttemptAutoPilot,
+    ConnectionNotice? notice,
     bool clearError = false,
     bool clearSince = false,
+    bool clearPending = false,
   }) {
     return ConnectionState(
       running: running ?? this.running,
       busy: busy ?? this.busy,
+      phase: phase ?? this.phase,
       activeTag: activeTag ?? this.activeTag,
       since: clearSince ? null : (since ?? this.since),
       error: clearError ? null : (error ?? this.error),
       warnings: warnings ?? this.warnings,
+      pendingNodeId:
+          clearPending ? null : (pendingNodeId ?? this.pendingNodeId),
+      pendingNodeName:
+          clearPending ? null : (pendingNodeName ?? this.pendingNodeName),
+      lastAttemptNodeId: lastAttemptNodeId ?? this.lastAttemptNodeId,
+      lastAttemptAutoPilot: lastAttemptAutoPilot ?? this.lastAttemptAutoPilot,
+      notice: notice ?? this.notice,
     );
   }
 }
@@ -423,6 +540,38 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
 
   final Ref _ref;
   final SessionTrafficTracker _traffic = SessionTrafficTracker();
+
+  /// Bumped by [cancelConnection]. An in-flight attempt checks it
+  /// after every await; a stale attempt stops the engine it just
+  /// started (or never starts it) instead of connecting anyway.
+  /// The native call itself cannot be aborted, so cancellation
+  /// takes effect at the next checkpoint.
+  int _generation = 0;
+
+  /// Serializes connect / Auto-Pilot / disconnect bodies. Cancel
+  /// returns the UI to idle immediately, but the native call may
+  /// still be in flight; the next attempt queues behind it instead
+  /// of racing two engine starts.
+  Future<void> _tail = Future<void>.value();
+
+  Future<void> _enqueue(Future<void> Function() op) {
+    final run = _tail.then((_) => op());
+    _tail = run.catchError((Object _) {});
+    return run;
+  }
+
+  /// After a cancelled attempt stopped (or started then stopped)
+  /// the engine, reflect that without clobbering a newer attempt
+  /// that was queued behind it.
+  void _finishCancelled() {
+    state = state.copyWith(
+      running: false,
+      clearSince: true,
+      busy: state.busy,
+      phase: state.busy ? state.phase : ConnectionPhase.idle,
+      clearPending: !state.busy,
+    );
+  }
 
   SessionTrafficTracker get trafficTracker => _traffic;
 
@@ -528,46 +677,215 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
 
   Future<void> connect(NodeProfile node) async {
     if (state.busy) return;
-    state = state.copyWith(busy: true, clearError: true);
+    final generation = _generation;
+    // Show progress immediately even if a cancelled attempt's
+    // native call is still draining ahead of this one in the queue.
+    state = state.copyWith(
+      busy: true,
+      phase: state.running
+          ? ConnectionPhase.switching
+          : ConnectionPhase.connecting,
+      clearError: true,
+      pendingNodeId: node.id,
+      pendingNodeName: node.name,
+      lastAttemptNodeId: node.id,
+      lastAttemptAutoPilot: false,
+      notice: ConnectionNotice.none,
+    );
+    await _enqueue(
+      () => _connect(node, autoPilot: false, generation: generation),
+    );
+  }
+
+  /// Cancels an in-flight connect / switch / Auto-Pilot probe.
+  /// Disconnect is not cancellable: stopping the engine must finish.
+  void cancelConnection() {
+    if (!state.canCancel) return;
+    _generation++;
+    state = state.copyWith(
+      busy: false,
+      phase: ConnectionPhase.idle,
+      clearError: true,
+      clearPending: true,
+      notice: ConnectionNotice.cancelled,
+    );
+    _ref.read(diagnosticsLogProvider).add('connection cancelled by user');
+  }
+
+  /// Repeats the last failed attempt (same node or Auto-Pilot).
+  Future<void> retryLast() async {
+    if (state.busy) return;
+    if (state.lastAttemptAutoPilot) {
+      await autoPilotConnect();
+      return;
+    }
+    final node = _ref.read(libraryProvider).nodeById(state.lastAttemptNodeId);
+    if (node == null) {
+      state = state.copyWith(error: 'no_nodes');
+      return;
+    }
+    await connect(node);
+  }
+
+  Future<void> _connect(
+    NodeProfile node, {
+    required bool autoPilot,
+    required int generation,
+  }) async {
+    if (generation != _generation) return;
+    final wasRunning = state.running;
+    state = state.copyWith(
+      busy: true,
+      phase:
+          wasRunning ? ConnectionPhase.switching : ConnectionPhase.connecting,
+      clearError: true,
+      pendingNodeId: node.id,
+      pendingNodeName: node.name,
+      lastAttemptNodeId: node.id,
+      lastAttemptAutoPilot: autoPilot,
+      notice: ConnectionNotice.none,
+    );
     final log = _ref.read(diagnosticsLogProvider);
+    final total = Stopwatch()..start();
+    var step = 'settings';
+    var stepWatch = Stopwatch()..start();
+    void logStep(String name) {
+      log.add('connect step=$name +${stepWatch.elapsedMilliseconds}ms '
+          '(total ${total.elapsedMilliseconds}ms)');
+      step = name;
+      stepWatch = Stopwatch()..start();
+    }
+    var stoppedOldEngine = false;
+    var startedEngine = false;
     try {
+      log.add('connect start tag=${node.tag} protocol=${node.protocol}');
       final settings = _ref.read(settingsProvider);
       final raw =
           await _ref.read(secureStoreProvider).read(node.secretKey) ?? '';
       final bridge = _ref.read(coreBridgeProvider);
-      final built = await bridge.buildConfig(
-        await _settingsJson(settings, node, raw),
-      );
+      logStep('build_config');
+      // Bounded steps: a wedged core call must surface as a
+      // structured timeout naming the step, never an endless
+      // spinner. Start gets the longest budget (rule-set download
+      // through the proxy; native layers bound it at 60-70s).
+      final built = await bridge
+          .buildConfig(await _settingsJson(settings, node, raw))
+          .timeout(
+            const Duration(seconds: 30),
+            onTimeout: () => throw const CoreUnavailableException(
+              'build_config_timeout',
+              'Building the core config timed out after 30s.',
+            ),
+          );
       for (final warning in built.warnings) {
         log.add('build warning ${warning.code}: ${warning.message}');
       }
+      if (generation != _generation) return;
       if (state.running) {
         // The running engine's selector only contains the previous config's
         // nodes, so switching profiles is a flush + restart, not a bare
         // selector switch.
+        logStep('stop_previous');
         await _flushSessionTraffic();
+        await bridge.stop().timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => throw const CoreUnavailableException(
+            'core_stop_timeout',
+            'Stopping the previous core timed out after 20s.',
+          ),
+        );
+        stoppedOldEngine = true;
+        _traffic.end();
+        if (generation != _generation) {
+          _finishCancelled();
+          return;
+        }
+      }
+      logStep('core_start');
+      final diagnostics = await bridge.start(built.config).timeout(
+        const Duration(seconds: 80),
+        onTimeout: () async {
+          try {
+            await bridge.stop().timeout(const Duration(seconds: 15));
+          } on Object {
+          }
+          throw const CoreUnavailableException(
+            'connect_timeout',
+            'Connect timed out after 80s at the core_start step; '
+                'the tunnel was torn down. See Diagnostics.',
+          );
+        },
+      );
+      startedEngine = true;
+      logStep('started');
+      if (diagnostics != null && diagnostics.isNotEmpty) {
+        log.add('connect diagnostics: $diagnostics');
+      }
+      if (generation != _generation) {
         await bridge.stop();
         _traffic.end();
+        _finishCancelled();
+        return;
       }
-      await bridge.start(built.config);
       _traffic.begin();
       // The node we actually connected to becomes the persisted
       // selection (covers tray/quick-switcher/Auto-Pilot paths), so
-      // disconnect and restart keep showing and reusing it.
-      await _ref.read(settingsProvider.notifier).selectNode(node);
+      // disconnect and restart keep showing and reusing it. A persist
+      // failure must not report a live connection as failed.
+      try {
+        await _ref.read(settingsProvider.notifier).selectNode(node);
+      } on Object catch (e) {
+        log.add('selection persist failed: $e');
+      }
+      if (generation != _generation) {
+        await bridge.stop();
+        _traffic.end();
+        _finishCancelled();
+        return;
+      }
       state = ConnectionState(
         running: true,
         activeTag: built.activeTag ?? node.tag,
         since: DateTime.now(),
         warnings: built.warnings,
+        // Kept so the "Connected to X" notice names the node that
+        // actually connected (Auto-Pilot may have changed selection).
+        pendingNodeId: node.id,
+        pendingNodeName: node.name,
+        lastAttemptNodeId: node.id,
+        lastAttemptAutoPilot: autoPilot,
+        notice: ConnectionNotice.connected,
       );
-      log.add('connected tag=${node.tag} protocol=${node.protocol}');
+      log.add('connected tag=${node.tag} protocol=${node.protocol} '
+          'total=${total.elapsedMilliseconds}ms');
     } on CoreUnavailableException catch (e) {
-      state = state.copyWith(busy: false, error: e.message);
-      log.add('connect failed code=${e.code}: ${e.message}');
+      if (generation != _generation) return;
+      state = state.copyWith(
+        running: wasRunning && !stoppedOldEngine && !startedEngine,
+        busy: false,
+        phase: ConnectionPhase.idle,
+        error: '${e.code}: ${e.message}',
+        clearPending: true,
+        clearSince: stoppedOldEngine,
+      );
+      log.add('connect failed step=$step '
+          '+${stepWatch.elapsedMilliseconds}ms '
+          'code=${e.code}: ${e.message}');
+      if (e.diagnostics != null && e.diagnostics!.isNotEmpty) {
+        log.add('connect diagnostics: ${e.diagnostics}');
+      }
     } on Object catch (e) {
-      state = state.copyWith(busy: false, error: '$e');
-      log.add('connect failed: $e');
+      if (generation != _generation) return;
+      state = state.copyWith(
+        running: wasRunning && !stoppedOldEngine && !startedEngine,
+        busy: false,
+        phase: ConnectionPhase.idle,
+        error: '$e',
+        clearPending: true,
+        clearSince: stoppedOldEngine,
+      );
+      log.add('connect failed step=$step '
+          '+${stepWatch.elapsedMilliseconds}ms: $e');
     }
   }
 
@@ -595,7 +913,22 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
 
   Future<void> disconnect() async {
     if (state.busy) return;
-    state = state.copyWith(busy: true, clearError: true);
+    state = state.copyWith(
+      busy: true,
+      phase: ConnectionPhase.disconnecting,
+      clearError: true,
+      notice: ConnectionNotice.none,
+    );
+    await _enqueue(_disconnectBody);
+  }
+
+  Future<void> _disconnectBody() async {
+    state = state.copyWith(
+      busy: true,
+      phase: ConnectionPhase.disconnecting,
+      clearError: true,
+      notice: ConnectionNotice.none,
+    );
     Object? failure;
     try {
       await _ref.read(coreBridgeProvider).stop();
@@ -612,28 +945,57 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
     }
     _traffic.end();
     if (failure == null) {
-      state = const ConnectionState();
+      state = ConnectionState(
+        lastAttemptNodeId: state.lastAttemptNodeId,
+        lastAttemptAutoPilot: state.lastAttemptAutoPilot,
+        notice: ConnectionNotice.disconnected,
+      );
       _ref.read(diagnosticsLogProvider).add('disconnected');
     } else {
-      state = state.copyWith(busy: false, error: '$failure');
+      state = state.copyWith(
+        busy: false,
+        phase: ConnectionPhase.idle,
+        error: '$failure',
+      );
       _ref.read(diagnosticsLogProvider).add('disconnect failed: $failure');
     }
   }
 
   Future<void> autoPilotConnect() async {
+    if (state.busy) return;
     final library = _ref.read(libraryProvider);
-    if (library.nodes.isEmpty) return;
-    final results = await _ref
-        .read(probeProvider.notifier)
-        .probeNodes(library.nodes, ProbeKind.real);
-    ProbeResult? best;
-    for (final result in results) {
-      if (!result.ok) continue;
-      if (best == null || result.ms! < best.ms!) best = result;
+    if (library.nodes.isEmpty) {
+      // Surfaced as a localized error by the UI ('no_nodes' code),
+      // never a silent no-op.
+      state = state.copyWith(
+        error: 'no_nodes',
+        lastAttemptAutoPilot: true,
+        notice: ConnectionNotice.none,
+      );
+      return;
     }
-    final node = library.nodeById(best?.id) ?? library.nodes.first;
-    await _ref.read(settingsProvider.notifier).selectNode(node);
-    await connect(node);
+    final generation = _generation;
+    state = state.copyWith(
+      busy: true,
+      phase: ConnectionPhase.probing,
+      clearError: true,
+      lastAttemptAutoPilot: true,
+      notice: ConnectionNotice.none,
+    );
+    await _enqueue(() async {
+      if (generation != _generation) return;
+      final results = await _ref
+          .read(probeProvider.notifier)
+          .probeNodes(library.nodes, ProbeKind.real);
+      if (generation != _generation) return;
+      ProbeResult? best;
+      for (final result in results) {
+        if (!result.ok) continue;
+        if (best == null || result.ms! < best.ms!) best = result;
+      }
+      final node = library.nodeById(best?.id) ?? library.nodes.first;
+      await _connect(node, autoPilot: true, generation: generation);
+    });
   }
 }
 
@@ -714,12 +1076,10 @@ final subscriptionSchedulerProvider = Provider<SubscriptionScheduler>((ref) {
   return scheduler;
 });
 
-final usageProvider = FutureProvider<List<UsageDay>>((ref) async {
-  try {
-    return await ref.watch(databaseProvider).usageDays();
-  } on Object {
-    return const <UsageDay>[];
-  }
+/// Traffic usage. Errors propagate so the Stats card can show an
+/// error with retry instead of fake all-zero usage.
+final usageProvider = FutureProvider<List<UsageDay>>((ref) {
+  return ref.watch(databaseProvider).usageDays();
 });
 
 class ProbeState {
@@ -737,6 +1097,10 @@ class ProbeState {
 
   ProbeResult? operator [](String id) => results[id];
   bool isProbing(String id) => probingIds.contains(id);
+
+  /// Nodes with a probe in flight; drives the batch progress banner.
+  int get probingCount => probingIds.length;
+  bool get anyProbing => probingIds.isNotEmpty;
 }
 
 class ProbeNotifier extends StateNotifier<ProbeState> {
@@ -744,35 +1108,72 @@ class ProbeNotifier extends StateNotifier<ProbeState> {
 
   final Ref _ref;
 
+  /// Prepared probe payloads keyed by node identity. Re-probing (the
+  /// common "ping all again" flow) previously re-read every secret
+  /// from secure storage and re-decoded every node JSON on the UI
+  /// isolate before the first packet was sent. Invalidated whenever
+  /// the library stores/deletes children, because subscription refresh
+  /// reuses positional node ids for different credentials.
+  final Map<String, Map<String, dynamic>> _payloadCache =
+      <String, Map<String, dynamic>>{};
+
+  void invalidateCache() => _payloadCache.clear();
+
+  String _cacheKey(NodeProfile node) =>
+      '${node.id}|${node.secretKey}|${node.server}|${node.port}|'
+      '${node.protocol}|${node.name}';
+
+  Future<List<Map<String, dynamic>>> _prepare(
+    List<NodeProfile> nodes,
+  ) async {
+    final secure = _ref.read(secureStoreProvider);
+    final payload = List<Map<String, dynamic>?>.filled(nodes.length, null);
+    final misses = <int>[];
+    for (var i = 0; i < nodes.length; i++) {
+      final cached = _payloadCache[_cacheKey(nodes[i])];
+      if (cached != null) {
+        payload[i] = cached;
+      } else {
+        misses.add(i);
+      }
+    }
+    if (misses.isNotEmpty) {
+      final stored = await mapBounded<int, String>(
+        misses,
+        secureStoreConcurrency,
+        (index, _) async => await secure.read(nodes[index].secretKey) ?? '',
+      );
+      final totalChars = stored.fold<int>(0, (sum, raw) => sum + raw.length);
+      final decoded = (misses.length > 16 || totalChars > 65536)
+          ? await compute(decodeStoredNodes, stored)
+          : decodeStoredNodes(stored);
+      for (var j = 0; j < misses.length; j++) {
+        final node = nodes[misses[j]];
+        final entry = <String, dynamic>{
+          'id': node.id,
+          'name': node.name,
+          'protocol': node.protocol,
+          'server': node.server,
+          'port': node.port,
+          'raw': stored[j],
+        };
+        final nodeJson = decoded[j];
+        if (nodeJson != null) {
+          entry.addAll(nodeJson);
+          entry['id'] = node.id;
+        }
+        _payloadCache[_cacheKey(node)] = entry;
+        payload[misses[j]] = entry;
+      }
+    }
+    return payload.cast<Map<String, dynamic>>();
+  }
+
   Future<List<ProbeResult>> probeNodes(
     List<NodeProfile> nodes,
     ProbeKind kind,
   ) async {
-    final secure = _ref.read(secureStoreProvider);
-    final payload = <Map<String, dynamic>>[];
-    for (final node in nodes) {
-      final stored = await secure.read(node.secretKey) ?? '';
-      final entry = <String, dynamic>{
-        'id': node.id,
-        'name': node.name,
-        'protocol': node.protocol,
-        'server': node.server,
-        'port': node.port,
-        'raw': stored,
-      };
-      if (stored.trimLeft().startsWith('{')) {
-        try {
-          final decoded = jsonDecode(stored);
-          if (decoded is Map) {
-            entry.addAll(decoded.map((k, v) => MapEntry('$k', v)));
-            entry['id'] = node.id;
-          }
-        } on FormatException {
-          // Keep the raw URI form.
-        }
-      }
-      payload.add(entry);
-    }
+    final payload = await _prepare(nodes);
     return _run(payload, kind);
   }
 
@@ -799,13 +1200,36 @@ class ProbeNotifier extends StateNotifier<ProbeState> {
       results: state.results,
       probingIds: <String>{...state.probingIds, ...ids},
     );
-    try {
-      final results = await _ref.read(coreBridgeProvider).probe(payload, kind);
+    void applyChunk(List<ProbeResult> chunk) {
       state = ProbeState(
         results: <String, ProbeResult>{
           ...state.results,
-          for (final result in results) result.id: result,
+          for (final result in chunk) result.id: result,
         },
+        probingIds: state.probingIds.difference(
+          chunk.map((result) => result.id).toSet(),
+        ),
+      );
+    }
+
+    try {
+      final bridge = _ref.read(coreBridgeProvider);
+      final List<ProbeResult> results;
+      if (bridge is ChunkedProbeBridge) {
+        // Desktop: results land chunk by chunk; the list fills in
+        // progressively instead of after the slowest node.
+        results = await (bridge as ChunkedProbeBridge).probeChunked(
+          payload,
+          kind,
+          onProgress: applyChunk,
+        );
+      } else {
+        results = await bridge.probe(payload, kind);
+        applyChunk(results);
+      }
+      // Any id the core did not report on stops showing as probing.
+      state = ProbeState(
+        results: state.results,
         probingIds: state.probingIds.difference(ids),
       );
       return results;

@@ -85,6 +85,17 @@ android {
 
     buildTypes {
         release {
+            // Explicitly no R8/minify: gomobile JNI reflection and
+            // the Go-invoked SocketProtector interface break
+            // silently under obfuscation, and a shrunk-but-dead VPN
+            // is worse than a larger APK. proguard-rules.pro carries
+            // the keep rules required before flipping this on.
+            isMinifyEnabled = false
+            isShrinkResources = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             // Real signing when android/key.properties exists (CI writes it
             // from secrets); debug keys otherwise so local release builds
             // still run. Never ship a debug-signed APK publicly.

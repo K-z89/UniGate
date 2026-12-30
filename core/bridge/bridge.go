@@ -8,6 +8,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -91,6 +92,21 @@ type Status struct {
 	StartedAt   string                  `json:"started_at,omitempty"`
 	UptimeSec   int64                   `json:"uptime_sec,omitempty"`
 	Warnings    []configbuilder.Warning `json:"warnings,omitempty"`
+	// Connect diagnostics for the most recent start attempt: how
+	// long the engine start took, whether it degraded (remote
+	// rule-sets stripped after a failed/timed-out initial
+	// download), and the structured error when it failed. The app
+	// surfaces these in Diagnostics instead of a silent hang.
+	LastStartMs       int64  `json:"last_start_ms,omitempty"`
+	LastStartDegraded bool   `json:"last_start_degraded,omitempty"`
+	LastErrorCode     string `json:"last_error_code,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
+}
+
+// degradedReporter is implemented by engines that can report a
+// degraded (rule-set-stripped) start.
+type degradedReporter interface {
+	LastStartDegraded() bool
 }
 
 // Stats is a traffic snapshot: cumulative session bytes plus current
@@ -139,6 +155,11 @@ type Bridge struct {
 
 	protector SocketProtector
 	tunActive bool
+
+	lastStartMs       int64
+	lastStartDegraded bool
+	lastErrorCode     string
+	lastError         string
 	// startDone is non-nil while an engine start is in flight (rule-set
 	// download can take tens of seconds). Stop waits on it instead of
 	// reporting success while the start later completes behind a
@@ -294,6 +315,7 @@ func (b *Bridge) startConfig(ctx context.Context, configJSON []byte, opts startO
 		close(startDone)
 	}()
 
+	started := b.now()
 	var err error
 	if opts.useTun {
 		tunEngine, ok := engine.(TunEngine)
@@ -307,10 +329,25 @@ func (b *Bridge) startConfig(ctx context.Context, configJSON []byte, opts startO
 	} else {
 		err = engine.Start(ctx, configJSON)
 	}
+	elapsedMs := b.now().Sub(started).Milliseconds()
 	if err != nil {
-		return err
+		structured := structuredStartError(err)
+		b.mu.Lock()
+		b.lastStartMs = elapsedMs
+		b.lastStartDegraded = false
+		b.lastErrorCode = structured.Code
+		b.lastError = structured.Message
+		b.mu.Unlock()
+		return structured
 	}
 	b.mu.Lock()
+	b.lastStartMs = elapsedMs
+	b.lastStartDegraded = false
+	if reporter, ok := engine.(degradedReporter); ok {
+		b.lastStartDegraded = reporter.LastStartDegraded()
+	}
+	b.lastErrorCode = ""
+	b.lastError = ""
 	b.running = true
 	b.tunActive = opts.useTun
 	b.config = append([]byte(nil), configJSON...)
@@ -318,6 +355,33 @@ func (b *Bridge) startConfig(ctx context.Context, configJSON []byte, opts startO
 	b.mu.Unlock()
 	b.ResetStats()
 	return nil
+}
+
+// structuredStartError maps an engine start failure to a stable
+// code. Engine errors already carrying a "code: message" prefix
+// (core_start_timeout, already_running) keep it; everything else
+// becomes core_start_failed with the original message preserved,
+// instead of the mobile envelope's generic internal_error.
+func structuredStartError(err error) *Error {
+	var structured *Error
+	if errors.As(err, &structured) {
+		return structured
+	}
+	msg := err.Error()
+	if i := strings.Index(msg, ": "); i > 0 {
+		code := msg[:i]
+		valid := true
+		for _, r := range code {
+			if !(r >= 'a' && r <= 'z' || r == '_') {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return &Error{Code: code, Message: msg[i+2:]}
+		}
+	}
+	return &Error{Code: "core_start_failed", Message: msg}
 }
 
 // Stop stops the engine. Stopping a stopped bridge is a no-op. Final
@@ -396,11 +460,15 @@ func (b *Bridge) Status() Status {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st := Status{
-		Running:     b.running,
-		EngineReady: b.engineReady(),
-		ActiveTag:   b.activeTag,
-		FinalTag:    b.finalTag,
-		Warnings:    b.warnings,
+		Running:           b.running,
+		EngineReady:       b.engineReady(),
+		ActiveTag:         b.activeTag,
+		FinalTag:          b.finalTag,
+		Warnings:          b.warnings,
+		LastStartMs:       b.lastStartMs,
+		LastStartDegraded: b.lastStartDegraded,
+		LastErrorCode:     b.lastErrorCode,
+		LastError:         b.lastError,
 	}
 	if b.running {
 		st.StartedAt = b.startedAt.Format(time.RFC3339)

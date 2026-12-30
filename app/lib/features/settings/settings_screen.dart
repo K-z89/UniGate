@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -8,6 +9,7 @@ import '../../core/models.dart';
 import '../../core/providers.dart';
 import '../../core/secure_store.dart';
 import '../../l10n/app_strings.dart';
+import '../shared/state_views.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -23,15 +25,54 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   final _warpDomainsController = TextEditingController();
   final _splitController = TextEditingController();
   bool _controllersSeeded = false;
+  bool _warpRegistering = false;
+  double? _jitterDraft;
+  double? _updateHoursDraft;
+  final Map<String, Timer> _debounceTimers = <String, Timer>{};
+  final Map<String, void Function()> _pendingSaves =
+      <String, void Function()>{};
 
   @override
   void dispose() {
+    // Flush debounced domain-rule saves instead of dropping the
+    // last keystrokes when the user leaves the tab quickly. The
+    // notifier outlives this widget, so the captured closures are
+    // still valid here.
+    for (final timer in _debounceTimers.values) {
+      timer.cancel();
+    }
+    for (final save in _pendingSaves.values) {
+      save();
+    }
     _directController.dispose();
     _proxyController.dispose();
     _blockController.dispose();
     _warpDomainsController.dispose();
     _splitController.dispose();
     super.dispose();
+  }
+
+  /// Domain fields used to persist on every keystroke (a DB write
+  /// and a full settings rebuild per character). Debounce to one
+  /// save after typing pauses; dispose flushes anything pending.
+  void _saveDebounced(
+    String key,
+    AppSettings Function(AppSettings current) change,
+  ) {
+    // Capture the notifier now: dispose-time flush must not use ref.
+    final notifier = ref.read(settingsProvider.notifier);
+    _pendingSaves[key] = () => notifier.mutate(change);
+    _debounceTimers[key]?.cancel();
+    _debounceTimers[key] = Timer(const Duration(milliseconds: 600), () {
+      _pendingSaves.remove(key)?.call();
+    });
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   List<String> _lines(String text) => text
@@ -44,6 +85,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final strings = AppStrings.of(context);
     final settings = ref.watch(settingsProvider);
+    final settingsLoaded = ref.watch(settingsLoadedProvider);
+    if (!settingsLoaded) {
+      // Seeding the text controllers from pre-load defaults meant
+      // stored custom rules never appeared (and the first edit
+      // overwrote them). Wait for the real settings.
+      return Scaffold(
+        appBar: AppBar(title: Text(strings.settings)),
+        body: LoadingState(label: strings.loading),
+      );
+    }
     if (!_controllersSeeded) {
       _controllersSeeded = true;
       _directController.text = settings.customDirectDomains.join('\n');
@@ -79,22 +130,28 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             controller: _directController,
             label: strings.customDirectDomains,
             hint: strings.onePerLine,
-            onChanged: (text) =>
-                save((s) => s.copyWith(customDirectDomains: _lines(text))),
+            onChanged: (text) => _saveDebounced(
+              'direct',
+              (s) => s.copyWith(customDirectDomains: _lines(text)),
+            ),
           ),
           _DomainField(
             controller: _proxyController,
             label: strings.customProxyDomains,
             hint: strings.onePerLine,
-            onChanged: (text) =>
-                save((s) => s.copyWith(customProxyDomains: _lines(text))),
+            onChanged: (text) => _saveDebounced(
+              'proxy',
+              (s) => s.copyWith(customProxyDomains: _lines(text)),
+            ),
           ),
           _DomainField(
             controller: _blockController,
             label: strings.customBlockDomains,
             hint: strings.onePerLine,
-            onChanged: (text) =>
-                save((s) => s.copyWith(customBlockDomains: _lines(text))),
+            onChanged: (text) => _saveDebounced(
+              'block',
+              (s) => s.copyWith(customBlockDomains: _lines(text)),
+            ),
           ),
           const SizedBox(height: 8),
           _SectionTitle(strings.splitTunneling),
@@ -105,6 +162,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               Expanded(
                 child: TextField(
                   controller: _splitController,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _addSplitApp(settings, strings),
                   decoration: InputDecoration(
                     labelText: strings.addAppOrProcess,
                     border: const OutlineInputBorder(),
@@ -113,23 +172,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
               const SizedBox(width: 8),
               FilledButton(
-                onPressed: () {
-                  final value = _splitController.text.trim();
-                  if (value.isEmpty) return;
-                  _splitController.clear();
-                  save(
-                    (s) => s.copyWith(
-                      splitTunnelApps: <String>[
-                        ...settings.splitTunnelApps,
-                        value,
-                      ],
-                    ),
-                  );
-                },
+                onPressed: () => _addSplitApp(settings, strings),
                 child: Text(strings.add),
               ),
             ],
           ),
+          if (settings.splitTunnelApps.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                strings.splitTunnelEmpty,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
           Wrap(
             spacing: 8,
             children: <Widget>[
@@ -138,9 +193,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   label: Text(app),
                   onDeleted: () => save(
                     (s) => s.copyWith(
-                      splitTunnelApps: settings.splitTunnelApps
-                          .where((a) => a != app)
-                          .toList(),
+                      splitTunnelApps:
+                          s.splitTunnelApps.where((a) => a != app).toList(),
                     ),
                   ),
                 ),
@@ -177,14 +231,28 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             controller: _warpDomainsController,
             label: strings.warpCustomDomains,
             hint: strings.onePerLine,
-            onChanged: (text) =>
-                save((s) => s.copyWith(warpDomains: _lines(text))),
+            onChanged: (text) => _saveDebounced(
+              'warpDomains',
+              (s) => s.copyWith(warpDomains: _lines(text)),
+            ),
           ),
           Row(
             children: <Widget>[
-              FilledButton.tonal(
-                onPressed: () => _registerWarp(settings),
-                child: Text(strings.warpAutoRegister),
+              FilledButton.tonalIcon(
+                onPressed:
+                    _warpRegistering ? null : () => _registerWarp(settings),
+                icon: _warpRegistering
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.cloud_outlined),
+                label: Text(
+                  _warpRegistering
+                      ? strings.warpRegistering
+                      : strings.warpAutoRegister,
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -207,18 +275,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           if (settings.gamingEnabled) Text(strings.gamingBatteryNote),
           const SizedBox(height: 8),
           Text(
-            '${strings.jitterLock}: ${settings.jitterThresholdMs} ${strings.ms}',
+            '${strings.jitterLock}: '
+            '${(_jitterDraft ?? settings.jitterThresholdMs).round()} '
+            '${strings.ms}',
           ),
           Text(strings.jitterLockHint),
           Slider(
-            value: settings.jitterThresholdMs.toDouble(),
+            value: _jitterDraft ?? settings.jitterThresholdMs.toDouble(),
             min: 5,
             max: 200,
             divisions: 39,
-            label: '${settings.jitterThresholdMs} ${strings.ms}',
-            onChanged: (value) => save(
-              (s) => s.copyWith(jitterThresholdMs: value.round()),
-            ),
+            label: '${(_jitterDraft ?? settings.jitterThresholdMs).round()} '
+                '${strings.ms}',
+            // Local draft while dragging; persist once on release
+            // instead of a DB write per slider tick.
+            onChanged: (value) => setState(() => _jitterDraft = value),
+            onChangeEnd: (value) {
+              save((s) => s.copyWith(jitterThresholdMs: value.round()));
+              setState(() => _jitterDraft = null);
+            },
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
@@ -284,20 +359,36 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           const SizedBox(height: 12),
           Text(
             '${strings.subscriptionAutoUpdate}: '
-            '${settings.subscriptionUpdateHours} ${strings.hours}',
+            '${(_updateHoursDraft ?? settings.subscriptionUpdateHours).round()} '
+            '${strings.hours}',
           ),
           Slider(
-            value: settings.subscriptionUpdateHours.toDouble(),
+            value: _updateHoursDraft ??
+                settings.subscriptionUpdateHours.toDouble(),
             min: 1,
             max: 72,
             divisions: 71,
-            label: '${settings.subscriptionUpdateHours}',
-            onChanged: (value) => save(
-              (s) => s.copyWith(subscriptionUpdateHours: value.round()),
-            ),
+            label:
+                '${(_updateHoursDraft ?? settings.subscriptionUpdateHours).round()}',
+            onChanged: (value) => setState(() => _updateHoursDraft = value),
+            onChangeEnd: (value) {
+              save(
+                (s) => s.copyWith(subscriptionUpdateHours: value.round()),
+              );
+              setState(() => _updateHoursDraft = null);
+            },
           ),
           const Divider(height: 32),
-          _SectionTitle(strings.diagnostics),
+          Row(
+            children: <Widget>[
+              Expanded(child: _SectionTitle(strings.diagnostics)),
+              IconButton(
+                tooltip: strings.refreshLog,
+                icon: const Icon(Icons.refresh),
+                onPressed: () => setState(() {}),
+              ),
+            ],
+          ),
           FilledButton.tonalIcon(
             onPressed: () async {
               final log = ref.read(diagnosticsLogProvider).exportRedacted();
@@ -327,8 +418,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     };
   }
 
+  void _addSplitApp(AppSettings settings, AppStrings strings) {
+    final value = _splitController.text.trim();
+    if (value.isEmpty) {
+      _showMessage(strings.enterValueFirst);
+      return;
+    }
+    if (settings.splitTunnelApps.contains(value)) {
+      _showMessage(strings.alreadyAdded);
+      return;
+    }
+    _splitController.clear();
+    ref.read(settingsProvider.notifier).mutate(
+          (s) => s.copyWith(
+            splitTunnelApps: <String>[...s.splitTunnelApps, value],
+          ),
+        );
+  }
+
   Future<void> _registerWarp(AppSettings settings) async {
     final strings = AppStrings.of(context);
+    setState(() => _warpRegistering = true);
     try {
       final account = await ref.read(coreBridgeProvider).registerWarp();
       await ref
@@ -338,12 +448,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           .read(settingsProvider.notifier)
           .mutate((s) => s.copyWith(warpRegistered: true));
       ref.read(diagnosticsLogProvider).add('warp registered');
+      if (!mounted) return;
+      _showMessage(strings.warpRegistered);
     } on Object catch (e) {
       ref.read(diagnosticsLogProvider).add('warp register failed: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${strings.importFailed}: $e')),
-      );
+      _showMessage('${strings.warpRegisterFailed}: $e');
+    } finally {
+      if (mounted) setState(() => _warpRegistering = false);
     }
   }
 }
@@ -357,7 +469,10 @@ class _SectionTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
-      child: Text(text, style: Theme.of(context).textTheme.titleLarge),
+      child: Semantics(
+        header: true,
+        child: Text(text, style: Theme.of(context).textTheme.titleLarge),
+      ),
     );
   }
 }

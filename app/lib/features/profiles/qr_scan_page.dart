@@ -15,6 +15,7 @@ class QrScanPage extends StatefulWidget {
 
 class _QrScanPageState extends State<QrScanPage> {
   bool _handled = false;
+  bool _decoding = false;
 
   bool get _isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
@@ -35,9 +36,17 @@ class _QrScanPageState extends State<QrScanPage> {
               Text(strings.qrDesktopPlaceholder, textAlign: TextAlign.center),
               const SizedBox(height: 16),
               FilledButton.icon(
-                onPressed: _pickQrImage,
-                icon: const Icon(Icons.image_outlined),
-                label: Text(strings.decodeQrImage),
+                onPressed: _decoding ? null : _pickQrImage,
+                icon: _decoding
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.image_outlined),
+                label: Text(
+                  _decoding ? strings.loading : strings.decodeQrImage,
+                ),
               ),
             ],
           ),
@@ -46,41 +55,77 @@ class _QrScanPageState extends State<QrScanPage> {
     }
     return Scaffold(
       appBar: AppBar(title: Text(strings.scanQr)),
-      body: MobileScanner(
-        onDetect: (capture) {
-          if (_handled) return;
-          for (final barcode in capture.barcodes) {
-            final value = barcode.rawValue;
-            if (value != null && value.isNotEmpty) {
-              _handled = true;
-              Navigator.of(context).pop(value);
-              return;
-            }
-          }
-        },
+      body: Stack(
+        children: <Widget>[
+          MobileScanner(
+            onDetect: (capture) {
+              if (_handled) return;
+              for (final barcode in capture.barcodes) {
+                final value = barcode.rawValue;
+                if (value != null && value.isNotEmpty) {
+                  _handled = true;
+                  Navigator.of(context).pop(value);
+                  return;
+                }
+              }
+            },
+          ),
+          PositionedDirectional(
+            start: 0,
+            end: 0,
+            bottom: 32,
+            child: Center(
+              child: Chip(
+                avatar: const Icon(Icons.qr_code_scanner, size: 18),
+                label: Text(strings.qrCameraHint),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 
   Future<void> _pickQrImage() async {
+    final strings = AppStrings.of(context);
     final picked = await FilePicker.platform.pickFiles(
       type: FileType.image,
       withData: false,
     );
     if (picked == null || picked.files.isEmpty || !mounted) return;
     final path = picked.files.single.path;
-    if (path == null) return;
-    final capture = await MobileScannerController().analyzeImage(path);
-    if (!mounted) return;
-    String? value;
-    for (final barcode in capture?.barcodes ?? const <Barcode>[]) {
-      if (barcode.rawValue != null && barcode.rawValue!.isNotEmpty) {
-        value = barcode.rawValue;
-        break;
+    if (path == null) {
+      _showMessage(strings.fileReadFailed);
+      return;
+    }
+    setState(() => _decoding = true);
+    try {
+      final capture = await MobileScannerController().analyzeImage(path);
+      if (!mounted) return;
+      String? value;
+      for (final barcode in capture?.barcodes ?? const <Barcode>[]) {
+        if (barcode.rawValue != null && barcode.rawValue!.isNotEmpty) {
+          value = barcode.rawValue;
+          break;
+        }
       }
+      if (value != null && value.isNotEmpty) {
+        Navigator.of(context).pop(value);
+      } else {
+        // Was silent: user picked an image and nothing happened.
+        _showMessage(strings.qrNotFound);
+      }
+    } on Object catch (e) {
+      if (mounted) _showMessage('${strings.qrNotFound}: $e');
+    } finally {
+      if (mounted) setState(() => _decoding = false);
     }
-    if (value != null && value.isNotEmpty) {
-      Navigator.of(context).pop(value);
-    }
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 }

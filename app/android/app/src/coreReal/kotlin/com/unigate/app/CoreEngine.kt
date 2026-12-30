@@ -82,7 +82,12 @@ object CoreEngine {
         // service's protect() when the tunnel is up; clear any stale
         // protector (capturing a destroyed service) when it is not.
         val service = UniGateVpnService.activeInstance
-        if (service != null && UniGateVpnService.isTunnelRunning()) {
+        if (UniGateVpnService.startState == UniGateVpnService.STATE_STARTING) {
+            // A connect is registering its protector right now;
+            // clearing/replacing it mid-start could strip socket
+            // protection from the starting core. Probe unprotected
+            // this once (own package is excluded from the VPN).
+        } else if (service != null && UniGateVpnService.isTunnelRunning()) {
             unwrap(
                 Mobile.setSocketProtector(
                     object : SocketProtector {
@@ -127,7 +132,7 @@ object CoreEngine {
      * the tunnel; it is registered with the core before start. The core
      * duplicates [fd], so the service may close its copy afterwards.
      */
-    fun startTun(fd: Int, configJson: String, protector: (Long) -> Boolean) {
+    fun startTun(fd: Int, configJson: String, protector: (Long) -> Boolean): String {
         unwrap(
             Mobile.setSocketProtector(
                 object : SocketProtector {
@@ -135,6 +140,8 @@ object CoreEngine {
                 }
             )
         )
-        unwrap(Mobile.startTun(fd.toLong(), configJson))
+        // Returns the core status JSON (last_start_ms, degraded
+        // flag) for connect diagnostics.
+        return unwrap(Mobile.startTun(fd.toLong(), configJson))
     }
 }

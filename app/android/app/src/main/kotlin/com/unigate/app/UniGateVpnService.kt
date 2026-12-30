@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -44,6 +45,36 @@ class UniGateVpnService : VpnService() {
     private val coreExecutor = Executors.newSingleThreadExecutor()
     private var statsPoller: ScheduledExecutorService? = null
 
+    // Connect step diagnostics: "step=+123ms detail" lines published
+    // to lastDiagnostics as they happen, so a hang/error reports the
+    // exact stuck stage to Dart instead of a silent spinner.
+    private var diagStartedAtMs: Long = 0
+    private val diagLines = mutableListOf<String>()
+
+    @Synchronized
+    private fun diagReset(generation: Long) {
+        diagStartedAtMs = System.currentTimeMillis()
+        diagLines.clear()
+        diagLines.add("generation=$generation")
+        lastDiagnostics = diagLines.joinToString(" ")
+    }
+
+    @Synchronized
+    private fun diag(step: String, detail: String = "") {
+        val elapsed = System.currentTimeMillis() - diagStartedAtMs
+        diagLines.add(if (detail.isEmpty()) "$step=+${elapsed}ms" else "$step=+${elapsed}ms:$detail")
+        lastDiagnostics = diagLines.joinToString(" ")
+    }
+
+    /** Direct disconnect for callers that cannot startService. */
+    fun requestDisconnect() {
+        coreExecutor.execute {
+            diag("disconnect_requested")
+            stopTunnel()
+            stopSelf()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
@@ -73,19 +104,43 @@ class UniGateVpnService : VpnService() {
             }
             else -> {
                 val config = intent?.getStringExtra(EXTRA_CONFIG) ?: ""
-                // Must foreground promptly after startForegroundService;
-                // the (potentially slow) core start runs on the executor.
+                val generation = intent?.getLongExtra(EXTRA_GENERATION, 0L) ?: 0L
+                diagReset(generation)
+                startGeneration = generation
                 startState = STATE_STARTING
                 startError = null
-                startForeground(NOTIFICATION_ID, buildNotification("Connecting"))
-                coreExecutor.execute { startTunnel(config) }
+                try {
+                    // Must foreground promptly after
+                    // startForegroundService; the (potentially slow)
+                    // core start runs on the executor. Explicit
+                    // specialUse type on Android 14+ matches the
+                    // manifest + FOREGROUND_SERVICE_SPECIAL_USE.
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            buildNotification("Connecting"),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, buildNotification("Connecting"))
+                    }
+                    diag("foreground")
+                } catch (e: Exception) {
+                    diag("foreground_failed", e.javaClass.simpleName)
+                    startState = STATE_ERROR
+                    startError = "foreground_start_failed: " +
+                        (e.message ?: e.javaClass.simpleName)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                coreExecutor.execute { startTunnel(config, generation) }
                 return START_STICKY
             }
         }
     }
 
     /** Runs on [coreExecutor]: core start can block on rule-set fetch. */
-    private fun startTunnel(config: String) {
+    private fun startTunnel(config: String, generation: Long) {
         try {
             // Switching nodes while running is a restart: the running
             // selector only contains the previous config's nodes, and
@@ -95,13 +150,19 @@ class UniGateVpnService : VpnService() {
             stopStatsPolling()
             try {
                 CoreEngine.stop()
-            } catch (e: CoreUnavailableException) {
-                // No previous core to stop.
+            } catch (e: Exception) {
+                diag("stop_previous_failed", e.message ?: e.javaClass.simpleName)
             }
             tunInterface?.close()
             tunInterface = null
+            diag("stop_previous")
 
             val tun = TunConfig.parse(config)
+            diag(
+                "tun_config",
+                "mtu=${tun.mtu},addresses=${tun.addresses.size}," +
+                    "include=${tun.includePackages.size},exclude=${tun.excludePackages.size}"
+            )
             if (tun.gaming) acquireWakeLock() else releaseWakeLock()
 
             val builder = Builder()
@@ -138,11 +199,19 @@ class UniGateVpnService : VpnService() {
                     "VPN permission not granted"
                 )
             tunInterface = established
-            CoreEngine.startTun(established.fd, withCacheFilePath(config)) {
+            diag("tun_established", "fd=${established.fd}")
+            val status = CoreEngine.startTun(
+                established.fd,
+                withCacheFilePath(config)
+            ) {
                 protect(it.toInt())
             }
-            startState = STATE_RUNNING
-            startError = null
+            diag("core_start", status.replace(" ", ""))
+            if (startGeneration == generation) {
+                startState = STATE_RUNNING
+                startError = null
+            }
+            diag("running")
             updateNotification("Connected")
             startStatsPolling()
         } catch (e: Exception) {
@@ -150,10 +219,16 @@ class UniGateVpnService : VpnService() {
             // blackholes every app's traffic while looking connected.
             val message = (e as? CoreUnavailableException)?.let {
                 "${it.code}: ${it.message}"
-            } ?: (e.message ?: "core start failed")
-            startState = STATE_ERROR
-            startError = message
-            stopTunnel()
+            } ?: "core_start_failed: ${e.message ?: e.javaClass.simpleName}"
+            diag("error", message.replace(" ", "_"))
+            val current = startGeneration == generation
+            if (current) {
+                startState = STATE_ERROR
+                startError = message
+            }
+            // A stale generation must not clear the state a newer
+            // connect already published.
+            stopTunnel(clearState = current)
             updateNotification("Failed: $message")
             stopForeground(STOP_FOREGROUND_DETACH)
             stopSelf()
@@ -252,12 +327,13 @@ class UniGateVpnService : VpnService() {
     }
 
     /** Runs on [coreExecutor] (or best-effort from [onDestroy]). */
-    private fun stopTunnel() {
+    private fun stopTunnel(clearState: Boolean = true) {
         stopStatsPolling()
         try {
             CoreEngine.stop()
-        } catch (e: CoreUnavailableException) {
-            // Stopping an unavailable core is a no-op.
+        } catch (e: Exception) {
+            // Stopping must always proceed to TUN teardown.
+            diag("core_stop_failed", e.message ?: e.javaClass.simpleName)
         }
         // The registered protector captures this service; clear it so
         // probes after disconnect do not call protect() on a dead
@@ -266,7 +342,7 @@ class UniGateVpnService : VpnService() {
         tunInterface?.close()
         tunInterface = null
         releaseWakeLock()
-        if (startState != STATE_ERROR) {
+        if (clearState && startState != STATE_ERROR) {
             startState = STATE_IDLE
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -359,8 +435,12 @@ class UniGateVpnService : VpnService() {
     }
 
     private fun updateNotification(text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(text))
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification(text))
+        } catch (e: Exception) {
+            // Notification failures never affect the tunnel.
+        }
     }
 
     /** TUN parameters mirrored from the sing-box config. */
@@ -466,6 +546,7 @@ class UniGateVpnService : VpnService() {
         const val ACTION_SWITCH = "com.unigate.app.SWITCH"
         const val EXTRA_CONFIG = "config"
         const val EXTRA_TAG = "tag"
+        const val EXTRA_GENERATION = "generation"
 
         const val STATE_IDLE = "idle"
         const val STATE_STARTING = "starting"
@@ -478,6 +559,14 @@ class UniGateVpnService : VpnService() {
 
         @Volatile
         var startError: String? = null
+
+        /** Connect generation the state above belongs to. */
+        @Volatile
+        var startGeneration: Long = 0
+
+        /** Latest connect step diagnostics, read by MainActivity. */
+        @Volatile
+        var lastDiagnostics: String = "idle"
 
         @Volatile
         var activeInstance: UniGateVpnService? = null

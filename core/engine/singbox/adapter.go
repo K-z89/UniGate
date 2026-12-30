@@ -31,11 +31,36 @@ func init() { Available = true }
 // bridge.TrafficSource via sing-box's trafficcontrol manager, and
 // bridge.TunEngine on Android/Linux (caller-supplied TUN fd).
 type Engine struct {
+	// startMu serialises Start/StartTun/Stop. mu only guards the
+	// fields below and is never held across instance.Start: that call
+	// can block tens of seconds on a remote rule-set download, and
+	// holding mu across it froze TrafficTotals, SetSocketProtector
+	// (queued ahead of buildConfig on Android) and SwitchNode for
+	// the whole connect.
+	startMu   sync.Mutex
 	mu        sync.Mutex
 	instance  *box.Box
 	traffic   *trafficcontrol.Manager
 	protector bridge.SocketProtector
+	degraded  bool
+	// abandoned is closed when a start goroutine that outlived its
+	// deadline finally returns; new starts refuse until then.
+	abandoned chan struct{}
 }
+
+// Start deadlines. The caller's context (60s from the mobile entry)
+// is honoured; these only cap sub-attempts. A first attempt carrying
+// remote rule-sets gets ruleSetStartTimeout: their initial download
+// is fatal-or-blocking at sing-box start and fetched through the
+// proxy, so a blackholing node used to hang connect forever (the
+// context was previously ignored entirely). On timeout/error the
+// start retries once without remote rule-sets (degraded routing)
+// inside the remaining budget instead of leaving no VPN at all.
+var (
+	ruleSetStartTimeout = 25 * time.Second
+	defaultStartTimeout = 50 * time.Second
+	startCloseGrace     = 10 * time.Second
+)
 
 var (
 	_ bridge.Engine        = (*Engine)(nil)
@@ -109,8 +134,8 @@ func newInstanceWithPlatform(configJSON []byte, platform adapter.PlatformInterfa
 // Start creates and starts a sing-box instance from configJSON. A TUN
 // inbound in the config is opened by sing-box itself (desktop); on
 // Android use StartTun with the VpnService fd instead.
-func (e *Engine) Start(_ context.Context, configJSON []byte) error {
-	return e.start(configJSON, nil)
+func (e *Engine) Start(ctx context.Context, configJSON []byte) error {
+	return e.start(ctx, configJSON, nil)
 }
 
 // StartTun starts sing-box on a caller-supplied TUN fd (Android
@@ -119,7 +144,7 @@ func (e *Engine) Start(_ context.Context, configJSON []byte) error {
 // are whatever the app configured on the VpnService.Builder (sing-box
 // cannot change them). The fd is duplicated, so the caller may close
 // its copy after StartTun returns. Supported on Android and Linux.
-func (e *Engine) StartTun(_ context.Context, fd int, configJSON []byte) error {
+func (e *Engine) StartTun(ctx context.Context, fd int, configJSON []byte) error {
 	e.mu.Lock()
 	protector := e.protector
 	e.mu.Unlock()
@@ -131,30 +156,79 @@ func (e *Engine) StartTun(_ context.Context, fd int, configJSON []byte) error {
 	if err != nil {
 		return err
 	}
-	return e.start(configJSON, platform)
+	return e.start(ctx, configJSON, platform)
 }
 
-func (e *Engine) start(configJSON []byte, platform adapter.PlatformInterface) error {
+// LastStartDegraded reports whether the running instance started
+// without its remote rule-sets (initial download failed or timed
+// out). Surfaced in bridge Status for connect diagnostics.
+func (e *Engine) LastStartDegraded() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.instance != nil {
-		return fmt.Errorf("sing-box engine already running")
+	return e.degraded
+}
+
+func (e *Engine) start(ctx context.Context, configJSON []byte, platform adapter.PlatformInterface) error {
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+	e.mu.Lock()
+	running := e.instance != nil
+	abandoned := e.abandoned
+	e.degraded = false
+	e.mu.Unlock()
+	if running {
+		return fmt.Errorf("already_running: sing-box engine already running")
 	}
-	err := e.startOnce(configJSON, platform)
-	if err != nil && strings.Contains(err.Error(), "initial rule-set") {
-		// A remote rule-set's initial download is fatal at sing-box
-		// start, and it is fetched through the proxy before the TUN
-		// carries anything. If that fetch fails (node down, rule-set
-		// host filtered, first run with no cache) the whole VPN used
-		// to stay down behind an established TUN. Retry once without
-		// the remote rule-sets: routing degrades to the remaining
-		// rules (typically global proxy) instead of no traffic at
-		// all. The next successful start with a warm cache or a
-		// reachable rule-set host restores full routing.
+	if abandoned != nil {
+		select {
+		case <-abandoned:
+			e.mu.Lock()
+			e.abandoned = nil
+			e.mu.Unlock()
+		default:
+			return fmt.Errorf("core_start_timeout: previous sing-box start is still shutting down; retry in a few seconds")
+		}
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultStartTimeout)
+		defer cancel()
+	}
+
+	attemptCtx := ctx
+	if hasRemoteRuleSets(configJSON) {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(ctx, ruleSetStartTimeout)
+		defer cancel()
+	}
+	err := e.startOnce(attemptCtx, configJSON, platform)
+	if err == nil {
+		return nil
+	}
+	// A remote rule-set's initial download is fatal at sing-box
+	// start, and it is fetched through the proxy before the TUN
+	// carries anything. If that fetch fails or hangs (node down,
+	// rule-set host filtered, first run with no cache) the whole
+	// VPN used to stay down behind an established TUN. Retry once
+	// without the remote rule-sets: routing degrades to the
+	// remaining rules (typically global proxy) instead of no
+	// traffic at all. The next successful start with a warm cache
+	// or a reachable rule-set host restores full routing.
+	if strings.Contains(err.Error(), "initial rule-set") ||
+		strings.Contains(err.Error(), "core_start_timeout") {
 		if stripped, changed, stripErr := stripRemoteRuleSets(configJSON); stripErr == nil && changed {
-			if retryErr := e.startOnce(stripped, platform); retryErr == nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			e.mu.Lock()
+			e.degraded = true
+			e.mu.Unlock()
+			if retryErr := e.startOnce(ctx, stripped, platform); retryErr == nil {
 				return nil
 			} else {
+				e.mu.Lock()
+				e.degraded = false
+				e.mu.Unlock()
 				return retryErr
 			}
 		}
@@ -162,9 +236,32 @@ func (e *Engine) start(configJSON []byte, platform adapter.PlatformInterface) er
 	return err
 }
 
-// startOnce creates and starts one instance. Caller holds e.mu and has
-// checked no instance is running.
-func (e *Engine) startOnce(configJSON []byte, platform adapter.PlatformInterface) error {
+// hasRemoteRuleSets reports whether the config carries remote
+// rule-sets whose initial download can block instance start.
+func hasRemoteRuleSets(configJSON []byte) bool {
+	var config map[string]any
+	if err := json.Unmarshal(configJSON, &config); err != nil {
+		return false
+	}
+	route, _ := config["route"].(map[string]any)
+	sets, _ := route["rule_set"].([]any)
+	for _, item := range sets {
+		if set, ok := item.(map[string]any); ok && set["type"] == "remote" {
+			return true
+		}
+	}
+	return false
+}
+
+// startOnce creates and starts one instance, bounded by ctx.
+// Caller holds startMu and has checked no instance is running.
+// instance.Start runs in a goroutine because sing-box gives it no
+// context: on deadline the instance is closed (scope cancellation
+// aborts the rule-set fetch) and given startCloseGrace to unwind.
+// A start that still has not returned is abandoned: the caller gets
+// a structured timeout and later starts refuse until it unwinds,
+// so no path hangs silently.
+func (e *Engine) startOnce(ctx context.Context, configJSON []byte, platform adapter.PlatformInterface) error {
 	instance, err := newInstanceWithPlatform(configJSON, platform)
 	if err != nil {
 		return err
@@ -175,36 +272,92 @@ func (e *Engine) startOnce(configJSON []byte, platform adapter.PlatformInterface
 	// Total() works without it and events are dropped non-blockingly.
 	traffic := trafficcontrol.NewManager()
 	instance.Router().AppendTracker(traffic)
-	if err := instance.Start(); err != nil {
-		instance.Close()
-		return fmt.Errorf("starting sing-box: %w", err)
+	done := make(chan error, 1)
+	go func() { done <- instance.Start() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			instance.Close()
+			return fmt.Errorf("starting sing-box: %w", err)
+		}
+	case <-ctx.Done():
+		closed := make(chan struct{})
+		go func() {
+			instance.Close()
+			close(closed)
+		}()
+		select {
+		case <-done:
+			// Start unwound (or even succeeded) after the deadline.
+			// Wait (bounded) for Close too, so a degraded retry
+			// does not race the old instance's listeners/TUN.
+			select {
+			case <-closed:
+			case <-time.After(startCloseGrace):
+			}
+		case <-time.After(startCloseGrace):
+			e.mu.Lock()
+			e.abandoned = done2chan(done)
+			e.mu.Unlock()
+		}
+		return fmt.Errorf("core_start_timeout: sing-box start did not finish before its deadline (%v); "+
+			"a remote rule-set download through the proxy is the usual cause", ctx.Err())
 	}
+	e.mu.Lock()
 	e.instance = instance
 	e.traffic = traffic
+	e.mu.Unlock()
 	return nil
+}
+
+// done2chan adapts the start result channel to a plain done signal
+// for the abandoned-start guard.
+func done2chan(done chan error) chan struct{} {
+	out := make(chan struct{})
+	go func() {
+		<-done
+		close(out)
+	}()
+	return out
 }
 
 // Stop closes the running instance.
 func (e *Engine) Stop() error {
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.instance == nil {
-		return nil
-	}
-	err := e.instance.Close()
+	instance := e.instance
+	abandoned := e.abandoned
 	e.instance = nil
 	e.traffic = nil
-	return err
+	e.degraded = false
+	e.mu.Unlock()
+	if instance == nil {
+		if abandoned != nil {
+			// Bounded wait for a timed-out start to unwind; never
+			// block disconnect indefinitely on it.
+			select {
+			case <-abandoned:
+				e.mu.Lock()
+				e.abandoned = nil
+				e.mu.Unlock()
+			case <-time.After(startCloseGrace):
+			}
+		}
+		return nil
+	}
+	return instance.Close()
 }
 
 // SwitchNode selects a node in the "proxy" selector outbound.
 func (e *Engine) SwitchNode(tag string) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.instance == nil {
+	instance := e.instance
+	e.mu.Unlock()
+	if instance == nil {
 		return fmt.Errorf("sing-box engine is not running")
 	}
-	outbound, ok := e.instance.Outbound().Outbound("proxy")
+	outbound, ok := instance.Outbound().Outbound("proxy")
 	if !ok {
 		return fmt.Errorf("no selector outbound %q (autopilot/gaming mode?)", "proxy")
 	}
@@ -280,7 +433,18 @@ func ephemeralConfig(node parser.Node, useProtector bool) ([]byte, string, error
 		"default_domain_resolver": "dns-local",
 	}
 	if useProtector {
+		// The platform supplies a no-op interface monitor (see
+		// platform.go), so this does not make sing-box create its
+		// netlink monitor, which Android bans for app uids and
+		// which was fatal at instance creation in v0.1.1.
 		route["auto_detect_interface"] = true
+	} else {
+		// Without a protector there is nothing for
+		// auto_detect_interface to apply on Android, and leaving a
+		// config-supplied true in place reintroduces the fatal
+		// netlink monitor. The app excludes its own package from
+		// the VPN in this mode.
+		delete(route, "auto_detect_interface")
 	}
 	config := map[string]any{
 		"log":   map[string]any{"level": "error", "timestamp": false},
@@ -336,7 +500,18 @@ func normalizeTunConfig(configJSON []byte, useProtector bool) ([]byte, error) {
 		config["route"] = route
 	}
 	if useProtector {
+		// The platform supplies a no-op interface monitor (see
+		// platform.go), so this does not make sing-box create its
+		// netlink monitor, which Android bans for app uids and
+		// which was fatal at instance creation in v0.1.1.
 		route["auto_detect_interface"] = true
+	} else {
+		// Without a protector there is nothing for
+		// auto_detect_interface to apply on Android, and leaving a
+		// config-supplied true in place reintroduces the fatal
+		// netlink monitor. The app excludes its own package from
+		// the VPN in this mode.
+		delete(route, "auto_detect_interface")
 	}
 	if dns, ok := config["dns"].(map[string]any); ok {
 		if servers, ok := dns["servers"].([]any); ok {

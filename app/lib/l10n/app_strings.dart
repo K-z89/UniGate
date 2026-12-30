@@ -135,6 +135,55 @@ class AppStrings {
   String get probeFailed => _t('probeFailed');
   String get unknown => _t('unknown');
   String get loading => _t('loading');
+  String get retry => _t('retry');
+  String get details => _t('details');
+  String get disconnecting => _t('disconnecting');
+  String get switchingNode => _t('switchingNode');
+  String get findingFastestNode => _t('findingFastestNode');
+  String get connectionFailed => _t('connectionFailed');
+  String get connectionCancelled => _t('connectionCancelled');
+  String get cancelConnection => _t('cancelConnection');
+  String get searchNodes => _t('searchNodes');
+  String get clearSearch => _t('clearSearch');
+  String get noMatchingNodes => _t('noMatchingNodes');
+  String get sortedByLatency => _t('sortedByLatency');
+  String get sortedByName => _t('sortedByName');
+  String get deleteProfileTitle => _t('deleteProfileTitle');
+  String get deleteProfileBody => _t('deleteProfileBody');
+  String get profileDeleted => _t('profileDeleted');
+  String get subscriptionRefreshed => _t('subscriptionRefreshed');
+  String get refreshing => _t('refreshing');
+  String get importing => _t('importing');
+  String get refreshFailed => _t('refreshFailed');
+  String get warpRegistering => _t('warpRegistering');
+  String get warpRegisterFailed => _t('warpRegisterFailed');
+  String get telegramLinkUnavailable => _t('telegramLinkUnavailable');
+  String get fileReadFailed => _t('fileReadFailed');
+  String get qrNotFound => _t('qrNotFound');
+  String get qrCameraHint => _t('qrCameraHint');
+  String get splitTunnelEmpty => _t('splitTunnelEmpty');
+  String get alreadyAdded => _t('alreadyAdded');
+  String get enterValueFirst => _t('enterValueFirst');
+  String get usageLoadFailed => _t('usageLoadFailed');
+  String get libraryLoadFailed => _t('libraryLoadFailed');
+  String get settingsSaveFailed => _t('settingsSaveFailed');
+  String get noProfilesYet => _t('noProfilesYet');
+  String get addFirstProfile => _t('addFirstProfile');
+  String get noNodesInProfile => _t('noNodesInProfile');
+  String get appliesOnReconnect => _t('appliesOnReconnect');
+  String get refreshLog => _t('refreshLog');
+  String get selectedNodeLabel => _t('selectedNodeLabel');
+  String testingNodes(int count) =>
+      _t('testingNodes').replaceAll('{count}', '$count');
+  String importedCount(int count) =>
+      _t('importedCount').replaceAll('{count}', '$count');
+  String nodeSelected(String name) =>
+      _t('nodeSelected').replaceAll('{name}', name);
+  String connectedTo(String name) =>
+      _t('connectedTo').replaceAll('{name}', name);
+  String nodesShown(int shown, int total) => _t('nodesShown')
+      .replaceAll('{shown}', '$shown')
+      .replaceAll('{total}', '$total');
 
   static const _en = <String, String>{
     'appTitle': 'UniGate',
@@ -249,6 +298,51 @@ class AppStrings {
     'probeFailed': 'Failed',
     'unknown': 'Unknown',
     'loading': 'Loading...',
+    'retry': 'Retry',
+    'details': 'Details',
+    'disconnecting': 'Disconnecting...',
+    'switchingNode': 'Switching node...',
+    'findingFastestNode': 'Finding the fastest node...',
+    'connectionFailed': 'Connection failed',
+    'connectionCancelled': 'Connection cancelled',
+    'cancelConnection': 'Cancel connection',
+    'searchNodes': 'Search nodes',
+    'clearSearch': 'Clear search',
+    'noMatchingNodes': 'No nodes match your search.',
+    'sortedByLatency': 'Sorted by latency (fastest first)',
+    'sortedByName': 'Sorted by name',
+    'deleteProfileTitle': 'Delete profile?',
+    'deleteProfileBody':
+        'This profile and all its nodes will be removed from this device.',
+    'profileDeleted': 'Profile deleted',
+    'subscriptionRefreshed': 'Subscription updated',
+    'refreshing': 'Refreshing subscription...',
+    'importing': 'Importing profile...',
+    'refreshFailed': 'Subscription refresh failed',
+    'warpRegistering': 'Registering WARP...',
+    'warpRegisterFailed': 'WARP registration failed',
+    'telegramLinkUnavailable': 'Telegram link is unavailable for this proxy.',
+    'fileReadFailed': 'Could not read the selected file.',
+    'qrNotFound': 'No QR code found in that image.',
+    'qrCameraHint': 'Point the camera at a QR code',
+    'splitTunnelEmpty': 'No apps added yet. Listed apps bypass the tunnel.',
+    'alreadyAdded': 'Already in the list',
+    'enterValueFirst': 'Enter a name first',
+    'usageLoadFailed': 'Could not load traffic usage.',
+    'libraryLoadFailed': 'Could not load your profiles.',
+    'settingsSaveFailed': 'Could not save settings.',
+    'noProfilesYet': 'No profiles yet',
+    'addFirstProfile':
+        'Import a subscription, config link, file or QR code to get started.',
+    'noNodesInProfile': 'This profile has no nodes yet.',
+    'appliesOnReconnect': 'This change applies on the next connection.',
+    'refreshLog': 'Refresh log',
+    'selectedNodeLabel': 'Selected node',
+    'testingNodes': 'Testing {count} node(s)...',
+    'importedCount': 'Imported {count} item(s)',
+    'nodeSelected': 'Selected {name}',
+    'connectedTo': 'Connected to {name}',
+    'nodesShown': '{shown} of {total} nodes',
   };
 
   static const _fa = <String, String>{
@@ -364,6 +458,52 @@ class AppStrings {
     'probeFailed': 'ناموفق',
     'unknown': 'نامشخص',
     'loading': 'در حال بارگذاری...',
+    'retry': 'تلاش دوباره',
+    'details': 'جزئیات',
+    'disconnecting': 'در حال قطع اتصال...',
+    'switchingNode': 'در حال تعویض گره...',
+    'findingFastestNode': 'در حال یافتن سریع‌ترین گره...',
+    'connectionFailed': 'اتصال ناموفق بود',
+    'connectionCancelled': 'اتصال لغو شد',
+    'cancelConnection': 'لغو اتصال',
+    'searchNodes': 'جستجوی گره‌ها',
+    'clearSearch': 'پاک کردن جستجو',
+    'noMatchingNodes': 'گرهی با جستجوی شما مطابقت ندارد.',
+    'sortedByLatency': 'مرتب‌شده بر اساس تأخیر (سریع‌ترین اول)',
+    'sortedByName': 'مرتب‌شده بر اساس نام',
+    'deleteProfileTitle': 'پروفایل حذف شود؟',
+    'deleteProfileBody':
+        'این پروفایل و همه گره‌هایش از این دستگاه حذف می‌شوند.',
+    'profileDeleted': 'پروفایل حذف شد',
+    'subscriptionRefreshed': 'اشتراک به‌روزرسانی شد',
+    'refreshing': 'در حال به‌روزرسانی اشتراک...',
+    'importing': 'در حال وارد کردن پروفایل...',
+    'refreshFailed': 'به‌روزرسانی اشتراک ناموفق بود',
+    'warpRegistering': 'در حال ثبت WARP...',
+    'warpRegisterFailed': 'ثبت WARP ناموفق بود',
+    'telegramLinkUnavailable': 'پیوند تلگرام برای این پروکسی در دسترس نیست.',
+    'fileReadFailed': 'خواندن فایل انتخاب‌شده ممکن نشد.',
+    'qrNotFound': 'کد QR در آن تصویر پیدا نشد.',
+    'qrCameraHint': 'دوربین را به سمت کد QR بگیرید',
+    'splitTunnelEmpty':
+        'هنوز برنامه‌ای افزوده نشده است. برنامه‌های فهرست از تونل عبور نمی‌کنند.',
+    'alreadyAdded': 'قبلاً در فهرست هست',
+    'enterValueFirst': 'ابتدا یک نام وارد کنید',
+    'usageLoadFailed': 'بارگذاری مصرف ترافیک ممکن نشد.',
+    'libraryLoadFailed': 'بارگذاری پروفایل‌های شما ممکن نشد.',
+    'settingsSaveFailed': 'ذخیره تنظیمات ممکن نشد.',
+    'noProfilesYet': 'هنوز پروفایلی نیست',
+    'addFirstProfile':
+        'برای شروع، اشتراک، پیوند پیکربندی، فایل یا کد QR وارد کنید.',
+    'noNodesInProfile': 'این پروفایل هنوز گرهی ندارد.',
+    'appliesOnReconnect': 'این تغییر در اتصال بعدی اعمال می‌شود.',
+    'refreshLog': 'به‌روزرسانی گزارش',
+    'selectedNodeLabel': 'گره انتخاب‌شده',
+    'testingNodes': 'در حال تست {count} گره...',
+    'importedCount': '{count} مورد وارد شد',
+    'nodeSelected': '{name} انتخاب شد',
+    'connectedTo': 'به {name} متصل شد',
+    'nodesShown': '{shown} از {total} گره',
   };
 }
 

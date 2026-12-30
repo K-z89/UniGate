@@ -128,9 +128,13 @@ class AppDatabase {
 
   Future<void> deleteProfile(String profileId) async {
     final db = await _database;
-    await db.delete('nodes', where: 'profile_id = ?', whereArgs: [profileId]);
-    await db.delete('mtproto', where: 'profile_id = ?', whereArgs: [profileId]);
-    await db.delete('profiles', where: 'id = ?', whereArgs: [profileId]);
+    await db.transaction((txn) async {
+      await txn
+          .delete('nodes', where: 'profile_id = ?', whereArgs: [profileId]);
+      await txn
+          .delete('mtproto', where: 'profile_id = ?', whereArgs: [profileId]);
+      await txn.delete('profiles', where: 'id = ?', whereArgs: [profileId]);
+    });
   }
 
   /// Records a successful subscription refresh: new quota metadata and the
@@ -159,8 +163,58 @@ class AppDatabase {
   /// caller) ahead of storing a refreshed subscription payload.
   Future<void> deleteProfileChildren(String profileId) async {
     final db = await _database;
-    await db.delete('nodes', where: 'profile_id = ?', whereArgs: [profileId]);
-    await db.delete('mtproto', where: 'profile_id = ?', whereArgs: [profileId]);
+    await db.transaction((txn) async {
+      await txn
+          .delete('nodes', where: 'profile_id = ?', whereArgs: [profileId]);
+      await txn
+          .delete('mtproto', where: 'profile_id = ?', whereArgs: [profileId]);
+    });
+  }
+
+  /// Inserts a whole import's children in ONE transaction with a batch.
+  /// The old per-node `db.insert` loop paid a journal fsync per node,
+  /// which made large subscription imports crawl on Windows. Secrets
+  /// must already be in secure storage before this is called, so a
+  /// failure here leaves no half-visible profile behind.
+  Future<void> insertProfileChildren({
+    required List<NodeProfile> nodes,
+    required List<MtProtoProxy> mtproto,
+  }) async {
+    if (nodes.isEmpty && mtproto.isEmpty) return;
+    final db = await _database;
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final node in nodes) {
+        batch.insert(
+          'nodes',
+          <String, Object?>{
+            'id': node.id,
+            'profile_id': node.profileId,
+            'name': node.name,
+            'protocol': node.protocol,
+            'server': node.server,
+            'port': node.port,
+            'secret_key': node.secretKey,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final proxy in mtproto) {
+        batch.insert(
+          'mtproto',
+          <String, Object?>{
+            'id': proxy.id,
+            'profile_id': proxy.profileId,
+            'name': proxy.name,
+            'host': proxy.host,
+            'port': proxy.port,
+            'secret_key': proxy.secretKey,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
   }
 
   Future<void> insertNode(NodeProfile node) async {
