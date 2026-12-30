@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/core_bridge.dart';
 import '../../core/models.dart';
+import '../../core/profile_title.dart';
 import '../../core/providers.dart';
 import '../../core/traffic.dart';
 import '../../l10n/app_strings.dart';
@@ -48,14 +49,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     final connection = ref.watch(connectionProvider);
     final stats = ref.watch(statsProvider).valueOrNull ?? const CoreStats();
     final probes = ref.watch(probeProvider);
-    final activeNode = library.nodeById(settings.activeNodeId) ??
-        (library.nodes.isEmpty ? null : library.nodes.first);
+    final settingsLoaded = ref.watch(settingsLoadedProvider);
+    final activeNode = resolveSelectedNode(library, settings);
     final activeProfile = library.profileById(activeNode?.profileId);
     final latency = activeNode == null ? null : probes[activeNode.id]?.ms;
     final session = connection.since == null
         ? Duration.zero
         : DateTime.now().difference(connection.since!);
     final theme = Theme.of(context);
+
+    // Until persisted settings/library have loaded, the defaults
+    // (no selection, English) are not the truth; don't flash
+    // "No node selected" at a user who has profiles.
+    if (library.loading || !settingsLoaded) {
+      return Scaffold(
+        appBar: AppBar(title: Text(strings.appTitle)),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const CircularProgressIndicator(),
+              const SizedBox(height: 16),
+              Text(strings.loading),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       appBar: AppBar(title: Text(strings.appTitle)),
@@ -140,7 +160,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
                     Chip(label: Text(activeNode.protocol.toUpperCase())),
-                    Text(activeNode.name),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 220),
+                      child: Text(
+                        activeNode.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -161,15 +188,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: <Widget>[
                   _Metric(
                     label: strings.download,
-                    value: formatBps(stats.downBps),
+                    value: connection.running && !stats.available
+                        ? '-'
+                        : formatBps(stats.downBps),
                   ),
                   _Metric(
                     label: strings.upload,
-                    value: formatBps(stats.upBps),
+                    value: connection.running && !stats.available
+                        ? '-'
+                        : formatBps(stats.upBps),
                   ),
                   _Metric(
                     label: strings.sessionTime,
@@ -193,10 +223,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           _TrafficCard(
             profile: activeProfile,
             // Only unflushed session bytes are added on top of stored
-            // rows; after disconnect they live in usage_daily, and the
-            // core counters keep their last totals until the next start.
-            sessionUp: connection.running ? stats.upTotal : 0,
-            sessionDown: connection.running ? stats.downTotal : 0,
+            // rows; after disconnect they live in usage_daily. Using
+            // the tracker's pending bytes (not the core's cumulative
+            // totals) avoids double-counting after a mid-session
+            // flush on node switch.
+            sessionUp: connection.running
+                ? ref
+                    .read(connectionProvider.notifier)
+                    .trafficTracker
+                    .pendingUpBytes
+                : 0,
+            sessionDown: connection.running
+                ? ref
+                    .read(connectionProvider.notifier)
+                    .trafficTracker
+                    .pendingDownBytes
+                : 0,
           ),
           const SizedBox(height: 12),
           Card(
@@ -208,7 +250,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                   value: settings.autoPilot,
                   onChanged: (value) => ref
                       .read(settingsProvider.notifier)
-                      .update(settings.copyWith(autoPilot: value)),
+                      .mutate((s) => s.copyWith(autoPilot: value)),
                 ),
                 SwitchListTile(
                   title: Text(strings.warp),
@@ -216,7 +258,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                   value: settings.warpEnabled,
                   onChanged: (value) => ref
                       .read(settingsProvider.notifier)
-                      .update(settings.copyWith(warpEnabled: value)),
+                      .mutate((s) => s.copyWith(warpEnabled: value)),
                 ),
                 SwitchListTile(
                   title: Text(strings.gaming),
@@ -224,7 +266,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                   value: settings.gamingEnabled,
                   onChanged: (value) => ref
                       .read(settingsProvider.notifier)
-                      .update(settings.copyWith(gamingEnabled: value)),
+                      .mutate((s) => s.copyWith(gamingEnabled: value)),
                 ),
                 if (settings.gamingEnabled)
                   Padding(
@@ -267,7 +309,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                     Navigator.of(sheetContext).pop();
                     await ref
                         .read(settingsProvider.notifier)
-                        .update(settings.copyWith(autoPilot: true));
+                        .mutate((s) => s.copyWith(autoPilot: true));
                     await ref
                         .read(connectionProvider.notifier)
                         .autoPilotConnect();
@@ -277,26 +319,61 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                 for (final profile in library.profiles)
                   ListTile(
                     leading: const Icon(Icons.folder_outlined),
-                    title: Text(profile.title),
-                    subtitle: Text(profile.sourceType),
+                    title: Text(
+                      profileDisplayTitle(
+                        profile,
+                        profileNodes: library.nodes
+                            .where((n) => n.profileId == profile.id)
+                            .toList(),
+                        fallback: profile.isSubscription
+                            ? strings.subscriptionProfile
+                            : strings.importedProfile,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      '${profile.isSubscription ? strings.subscriptionProfile : strings.importedProfile}'
+                      ' • ${library.nodes.where((n) => n.profileId == profile.id).length} ${strings.nodes}',
+                    ),
+                    onTap: () async {
+                      final firstNode = library.nodes
+                          .where((n) => n.profileId == profile.id)
+                          .firstOrNull;
+                      if (firstNode == null) return;
+                      Navigator.of(sheetContext).pop();
+                      await ref
+                          .read(settingsProvider.notifier)
+                          .selectNode(firstNode);
+                      if (ref.read(connectionProvider).running) {
+                        await ref
+                            .read(connectionProvider.notifier)
+                            .connect(firstNode);
+                      }
+                    },
                   ),
                 const Divider(),
                 for (final node in library.nodes)
                   ListTile(
                     leading: Chip(label: Text(node.protocol.toUpperCase())),
-                    title: Text(node.name),
-                    subtitle: Text('${node.server}:${node.port}'),
+                    title: Text(
+                      node.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      '${node.server}:${node.port}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                     trailing: settings.activeNodeId == node.id
                         ? const Icon(Icons.check_circle)
                         : null,
                     onTap: () async {
                       Navigator.of(sheetContext).pop();
-                      await ref.read(settingsProvider.notifier).update(
-                            settings.copyWith(
-                              activeNodeId: node.id,
-                              activeProfileId: node.profileId,
-                            ),
-                          );
+                      await ref
+                          .read(settingsProvider.notifier)
+                          .selectNode(node);
                       if (ref.read(connectionProvider).running) {
                         await ref
                             .read(connectionProvider.notifier)
@@ -321,11 +398,23 @@ class _Metric extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: <Widget>[
-        Text(value, style: Theme.of(context).textTheme.titleSmall),
-        Text(label, style: Theme.of(context).textTheme.bodySmall),
-      ],
+    return Expanded(
+      child: Column(
+        children: <Widget>[
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
     );
   }
 }
@@ -369,7 +458,6 @@ class _TrafficCard extends ConsumerWidget {
             ),
             const SizedBox(height: 12),
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: <Widget>[
                 _Metric(
                   label: strings.todayUsage,
@@ -419,7 +507,11 @@ class _TrafficCard extends ConsumerWidget {
             ),
             if (subscription != null) ...<Widget>[
               const Divider(height: 24),
-              if (subscription.isUnlimited)
+              if (!subscription.quotaKnown)
+                // No subscription-userinfo headers: quota is unknown,
+                // not unlimited.
+                Text('${strings.remainingTraffic}: ${strings.unknown}')
+              else if (subscription.isUnlimited)
                 Text('${strings.remainingTraffic}: ${strings.unlimited}')
               else ...<Widget>[
                 Row(

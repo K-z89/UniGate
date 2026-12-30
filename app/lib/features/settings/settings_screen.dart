@@ -52,8 +52,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       _warpDomainsController.text = settings.warpDomains.join('\n');
     }
 
-    void save(AppSettings next) =>
-        ref.read(settingsProvider.notifier).update(next);
+    void save(AppSettings Function(AppSettings current) change) =>
+        ref.read(settingsProvider.notifier).mutate(change);
 
     return Scaffold(
       appBar: AppBar(title: Text(strings.settings)),
@@ -69,7 +69,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   label: Text(_presetLabel(preset, strings)),
                   selected: settings.routingPreset == preset,
                   onSelected: (_) =>
-                      save(settings.copyWith(routingPreset: preset)),
+                      save((s) => s.copyWith(routingPreset: preset)),
                 ),
             ],
           ),
@@ -80,21 +80,21 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             label: strings.customDirectDomains,
             hint: strings.onePerLine,
             onChanged: (text) =>
-                save(settings.copyWith(customDirectDomains: _lines(text))),
+                save((s) => s.copyWith(customDirectDomains: _lines(text))),
           ),
           _DomainField(
             controller: _proxyController,
             label: strings.customProxyDomains,
             hint: strings.onePerLine,
             onChanged: (text) =>
-                save(settings.copyWith(customProxyDomains: _lines(text))),
+                save((s) => s.copyWith(customProxyDomains: _lines(text))),
           ),
           _DomainField(
             controller: _blockController,
             label: strings.customBlockDomains,
             hint: strings.onePerLine,
             onChanged: (text) =>
-                save(settings.copyWith(customBlockDomains: _lines(text))),
+                save((s) => s.copyWith(customBlockDomains: _lines(text))),
           ),
           const SizedBox(height: 8),
           _SectionTitle(strings.splitTunneling),
@@ -118,7 +118,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   if (value.isEmpty) return;
                   _splitController.clear();
                   save(
-                    settings.copyWith(
+                    (s) => s.copyWith(
                       splitTunnelApps: <String>[
                         ...settings.splitTunnelApps,
                         value,
@@ -137,7 +137,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 InputChip(
                   label: Text(app),
                   onDeleted: () => save(
-                    settings.copyWith(
+                    (s) => s.copyWith(
                       splitTunnelApps: settings.splitTunnelApps
                           .where((a) => a != app)
                           .toList(),
@@ -153,8 +153,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             title: Text(strings.warp),
             subtitle: Text(strings.warpHint),
             value: settings.warpEnabled,
-            onChanged: (value) =>
-                save(settings.copyWith(warpEnabled: value)),
+            onChanged: (value) => save((s) => s.copyWith(warpEnabled: value)),
           ),
           Text(strings.warpMode),
           const SizedBox(height: 8),
@@ -171,7 +170,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ],
             selected: <WarpMode>{settings.warpMode},
             onSelectionChanged: (selection) =>
-                save(settings.copyWith(warpMode: selection.first)),
+                save((s) => s.copyWith(warpMode: selection.first)),
           ),
           const SizedBox(height: 12),
           _DomainField(
@@ -179,7 +178,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             label: strings.warpCustomDomains,
             hint: strings.onePerLine,
             onChanged: (text) =>
-                save(settings.copyWith(warpDomains: _lines(text))),
+                save((s) => s.copyWith(warpDomains: _lines(text))),
           ),
           Row(
             children: <Widget>[
@@ -203,11 +202,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             title: Text(strings.gaming),
             subtitle: Text(strings.gamingHint),
             value: settings.gamingEnabled,
-            onChanged: (value) =>
-                save(settings.copyWith(gamingEnabled: value)),
+            onChanged: (value) => save((s) => s.copyWith(gamingEnabled: value)),
           ),
-          if (settings.gamingEnabled)
-            Text(strings.gamingBatteryNote),
+          if (settings.gamingEnabled) Text(strings.gamingBatteryNote),
           const SizedBox(height: 8),
           Text(
             '${strings.jitterLock}: ${settings.jitterThresholdMs} ${strings.ms}',
@@ -220,7 +217,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             divisions: 39,
             label: '${settings.jitterThresholdMs} ${strings.ms}',
             onChanged: (value) => save(
-              settings.copyWith(jitterThresholdMs: value.round()),
+              (s) => s.copyWith(jitterThresholdMs: value.round()),
             ),
           ),
           SwitchListTile(
@@ -228,28 +225,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             title: Text(strings.aggressiveKeepalive),
             value: settings.aggressiveKeepalive,
             onChanged: (value) =>
-                save(settings.copyWith(aggressiveKeepalive: value)),
+                save((s) => s.copyWith(aggressiveKeepalive: value)),
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: Text(strings.gameAppsOnly),
             subtitle: Text(strings.gameAppsOnlyHint),
             value: settings.gameAppsOnly,
-            onChanged: (value) =>
-                save(settings.copyWith(gameAppsOnly: value)),
+            onChanged: (value) => save((s) => s.copyWith(gameAppsOnly: value)),
           ),
           const Divider(height: 32),
           _SectionTitle(strings.appSection),
           Text(strings.language),
           const SizedBox(height: 8),
-          SegmentedButton<String>(
-            segments: const <ButtonSegment<String>>[
-              ButtonSegment<String>(value: 'en', label: Text('English')),
-              ButtonSegment<String>(value: 'fa', label: Text('فارسی')),
+          Wrap(
+            spacing: 8,
+            children: <Widget>[
+              ChoiceChip(
+                label: Text(strings.systemLanguage),
+                selected: settings.localeChoice == 'system',
+                onSelected: (_) =>
+                    save((s) => s.copyWith(localeChoice: 'system')),
+              ),
+              ChoiceChip(
+                label: const Text('English'),
+                selected: settings.localeChoice == 'en',
+                onSelected: (_) => save((s) => s.copyWith(localeChoice: 'en')),
+              ),
+              ChoiceChip(
+                label: const Text('فارسی'),
+                selected: settings.localeChoice == 'fa',
+                onSelected: (_) => save((s) => s.copyWith(localeChoice: 'fa')),
+              ),
             ],
-            selected: <String>{settings.localeCode},
-            onSelectionChanged: (selection) =>
-                save(settings.copyWith(localeCode: selection.first)),
           ),
           const SizedBox(height: 12),
           Text(strings.theme),
@@ -271,7 +279,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ],
             selected: <String>{settings.themeMode},
             onSelectionChanged: (selection) =>
-                save(settings.copyWith(themeMode: selection.first)),
+                save((s) => s.copyWith(themeMode: selection.first)),
           ),
           const SizedBox(height: 12),
           Text(
@@ -285,7 +293,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             divisions: 71,
             label: '${settings.subscriptionUpdateHours}',
             onChanged: (value) => save(
-              settings.copyWith(subscriptionUpdateHours: value.round()),
+              (s) => s.copyWith(subscriptionUpdateHours: value.round()),
             ),
           ),
           const Divider(height: 32),
@@ -328,7 +336,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           .write(SecureStore.warpAccountKey, jsonEncode(account));
       await ref
           .read(settingsProvider.notifier)
-          .update(settings.copyWith(warpRegistered: true));
+          .mutate((s) => s.copyWith(warpRegistered: true));
       ref.read(diagnosticsLogProvider).add('warp registered');
     } on Object catch (e) {
       ref.read(diagnosticsLogProvider).add('warp register failed: $e');

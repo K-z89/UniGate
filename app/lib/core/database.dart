@@ -7,28 +7,41 @@ import 'package:sqflite/sqflite.dart';
 import 'models.dart';
 
 class AppDatabase {
-  Database? _db;
+  AppDatabase({DatabaseFactory? factory, String? path})
+      : _factory = factory,
+        _path = path;
 
-  Future<Database> get _database async {
-    final existing = _db;
-    if (existing != null) return existing;
-    final dir = await getApplicationSupportDirectory();
-    final db = await openDatabase(
-      p.join(dir.path, 'unigate.db'),
-      version: 2,
-      onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 2) {
-          await db.execute(
-            'ALTER TABLE profiles ADD COLUMN updated_at INTEGER NOT NULL '
-            'DEFAULT 0',
-          );
-          await db.execute(
-            'UPDATE profiles SET updated_at = created_at',
-          );
-        }
-      },
-      onCreate: (db, version) async {
-        await db.execute('''
+  final DatabaseFactory? _factory;
+  final String? _path;
+
+  // Cache the open future, not just the result: settings, library,
+  // usage and the scheduler all hit the database concurrently at
+  // startup, and each must share one open instead of racing several.
+  Future<Database>? _opening;
+
+  Future<Database> get _database => _opening ??= _open();
+
+  Future<Database> _open() async {
+    final path = _path ??
+        p.join((await getApplicationSupportDirectory()).path, 'unigate.db');
+    final factory = _factory ?? databaseFactory;
+    return factory.openDatabase(
+      path,
+      options: OpenDatabaseOptions(
+        version: 2,
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            await db.execute(
+              'ALTER TABLE profiles ADD COLUMN updated_at INTEGER NOT NULL '
+              'DEFAULT 0',
+            );
+            await db.execute(
+              'UPDATE profiles SET updated_at = created_at',
+            );
+          }
+        },
+        onCreate: (db, version) async {
+          await db.execute('''
           CREATE TABLE profiles(
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -38,7 +51,7 @@ class AppDatabase {
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL DEFAULT 0
           )''');
-        await db.execute('''
+          await db.execute('''
           CREATE TABLE nodes(
             id TEXT PRIMARY KEY,
             profile_id TEXT NOT NULL,
@@ -48,7 +61,7 @@ class AppDatabase {
             port INTEGER NOT NULL,
             secret_key TEXT NOT NULL
           )''');
-        await db.execute('''
+          await db.execute('''
           CREATE TABLE mtproto(
             id TEXT PRIMARY KEY,
             profile_id TEXT NOT NULL,
@@ -57,21 +70,20 @@ class AppDatabase {
             port INTEGER NOT NULL,
             secret_key TEXT NOT NULL
           )''');
-        await db.execute('''
+          await db.execute('''
           CREATE TABLE usage_daily(
             day TEXT PRIMARY KEY,
             up_bytes INTEGER NOT NULL DEFAULT 0,
             down_bytes INTEGER NOT NULL DEFAULT 0
           )''');
-        await db.execute('''
+          await db.execute('''
           CREATE TABLE settings(
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
           )''');
-      },
+        },
+      ),
     );
-    _db = db;
-    return db;
   }
 
   Future<void> insertProfile(Profile profile) async {
@@ -126,8 +138,9 @@ class AppDatabase {
   Future<void> updateProfileSubscription(
     String profileId,
     SubscriptionInfo? subscription,
-    int updatedAtMs,
-  ) async {
+    int updatedAtMs, {
+    String? title,
+  }) async {
     final db = await _database;
     await db.update(
       'profiles',
@@ -135,6 +148,7 @@ class AppDatabase {
         'subscription_json':
             subscription == null ? null : jsonEncode(subscription.toJson()),
         'updated_at': updatedAtMs,
+        if (title != null) 'title': title,
       },
       where: 'id = ?',
       whereArgs: <Object?>[profileId],

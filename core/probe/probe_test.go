@@ -91,12 +91,12 @@ func listenLocal(t *testing.T) (host string, port int, closeFn func()) {
 func TestTCPPingLocalListener(t *testing.T) {
 	host, port, closeFn := listenLocal(t)
 	defer closeFn()
-	delay, err := TCPPing(context.Background(), net.JoinHostPort(host, strconv.Itoa(port)), 2*time.Second)
+	delay, err := TCPPing(context.Background(), net.JoinHostPort(host, strconv.Itoa(port)), 2*time.Second, nil)
 	if err != nil || delay < 0 {
 		t.Fatalf("delay=%f err=%v", delay, err)
 	}
 	// Closed port fails.
-	if _, err := TCPPing(context.Background(), "127.0.0.1:1", 500*time.Millisecond); err == nil {
+	if _, err := TCPPing(context.Background(), "127.0.0.1:1", 500*time.Millisecond, nil); err == nil {
 		t.Fatal("ping to closed port should fail")
 	}
 }
@@ -108,7 +108,7 @@ func TestPingNodesAndGamingProbeLocal(t *testing.T) {
 		{Name: "local", Protocol: parser.ProtoSOCKS, Server: host, Port: port},
 		{Name: "dead", Protocol: parser.ProtoSOCKS, Server: "127.0.0.1", Port: 1},
 	}
-	results := PingNodes(context.Background(), nodes, time.Second, 4)
+	results := PingNodes(context.Background(), nodes, time.Second, 4, nil)
 	if results[0].DelayMs < 0 || results[1].DelayMs != -1 || results[1].Error == "" {
 		t.Fatalf("results: %+v", results)
 	}
@@ -116,7 +116,7 @@ func TestPingNodesAndGamingProbeLocal(t *testing.T) {
 	if ranked[0].Name != "local" {
 		t.Fatalf("ranked: %+v", ranked)
 	}
-	st := GamingProbe(context.Background(), nodes[0], 5, time.Millisecond, time.Second)
+	st := GamingProbe(context.Background(), nodes[0], 5, time.Millisecond, time.Second, nil)
 	if st.Received != 5 || st.LossPct != 0 || st.Name != "local" {
 		t.Fatalf("gaming probe: %+v", st)
 	}
@@ -131,5 +131,56 @@ func TestRealDelayUnavailable(t *testing.T) {
 	var perr *Error
 	if !errors.As(err, &perr) || perr.Code != "real_delay_unavailable" {
 		t.Fatalf("wrong error: %v", err)
+	}
+}
+
+func TestClassifyError(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{nil, ""},
+		{context.DeadlineExceeded, ErrKindTimeout},
+		{context.Canceled, ErrKindCancelled},
+		{&net.DNSError{Err: "no such host", Name: "x.invalid", IsNotFound: true}, ErrKindDNS},
+		{&net.DNSError{Err: "i/o timeout", Name: "x.invalid", IsTimeout: true}, ErrKindTimeout},
+		{&net.OpError{Op: "dial", Err: errors.New("connect: connection refused")}, ErrKindRefused},
+		{errors.New("dial tcp 203.0.113.1:443: i/o timeout"), ErrKindTimeout},
+		{errors.New("socket protect failed for fd 9"), ErrKindProtectFailed},
+		{errors.New("something else entirely"), ErrKindOther},
+	}
+	for _, c := range cases {
+		if got := ClassifyError(c.err); got != c.want {
+			t.Fatalf("ClassifyError(%v) = %q, want %q", c.err, got, c.want)
+		}
+	}
+}
+
+func TestPingNodesErrorKindRefused(t *testing.T) {
+	nodes := []parser.Node{{Name: "dead", Protocol: parser.ProtoSOCKS, Server: "127.0.0.1", Port: 1}}
+	results := PingNodes(context.Background(), nodes, time.Second, 2, nil)
+	if results[0].DelayMs != -1 || results[0].ErrorKind != ErrKindRefused {
+		t.Fatalf("results: %+v", results)
+	}
+}
+
+func TestProtectControlAbortsDial(t *testing.T) {
+	host, port, closeFn := listenLocal(t)
+	defer closeFn()
+	control := ProtectControl(func(fd int) bool { return false })
+	_, err := TCPPing(context.Background(),
+		net.JoinHostPort(host, strconv.Itoa(port)), 2*time.Second, control)
+	if err == nil || ClassifyError(err) != ErrKindProtectFailed {
+		t.Fatalf("protect-failed dial: err=%v kind=%q", err, ClassifyError(err))
+	}
+	seen := -1
+	control = ProtectControl(func(fd int) bool { seen = fd; return true })
+	delay, err := TCPPing(context.Background(),
+		net.JoinHostPort(host, strconv.Itoa(port)), 2*time.Second, control)
+	if err != nil || delay < 0 || seen < 0 {
+		t.Fatalf("protected dial: delay=%f err=%v fd=%d", delay, err, seen)
+	}
+	if ProtectControl(nil) != nil {
+		t.Fatal("nil protector should yield nil control")
 	}
 }

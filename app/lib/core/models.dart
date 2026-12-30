@@ -21,6 +21,14 @@ class SubscriptionInfo {
 
   int get used => upload + download;
   bool get isUnlimited => total <= 0;
+
+  /// True when the panel actually sent subscription-userinfo data. The
+  /// core always returns a metadata object for subscription fetches, so
+  /// an all-zero object means "headers absent / quota unknown", not
+  /// "unlimited": only claim unlimited when some header data exists
+  /// (a real unlimited plan still reports expire and/or usage).
+  bool get hasHeaderData => total > 0 || expire > 0 || used > 0;
+  bool get quotaKnown => hasHeaderData;
   int? get remainingBytes =>
       isUnlimited ? null : (total - used).clamp(0, total).toInt();
   double? get usedFraction =>
@@ -173,7 +181,7 @@ enum WarpMode { all, sensitive }
 
 class AppSettings {
   const AppSettings({
-    this.localeCode = 'en',
+    this.localeChoice = 'system',
     this.themeMode = 'system',
     this.routingPreset = RoutingPreset.bypassIran,
     this.customDirectDomains = const <String>[],
@@ -194,7 +202,9 @@ class AppSettings {
     this.activeProfileId,
   });
 
-  final String localeCode;
+  /// 'system' (follow device), 'en' or 'fa'. Explicit user choice only;
+  /// the default follows the device locale.
+  final String localeChoice;
   final String themeMode;
   final RoutingPreset routingPreset;
   final List<String> customDirectDomains;
@@ -215,7 +225,7 @@ class AppSettings {
   final String? activeProfileId;
 
   AppSettings copyWith({
-    String? localeCode,
+    String? localeChoice,
     String? themeMode,
     RoutingPreset? routingPreset,
     List<String>? customDirectDomains,
@@ -235,9 +245,10 @@ class AppSettings {
     String? activeNodeId,
     String? activeProfileId,
     bool clearActiveNode = false,
+    bool clearActiveProfile = false,
   }) {
     return AppSettings(
-      localeCode: localeCode ?? this.localeCode,
+      localeChoice: localeChoice ?? this.localeChoice,
       themeMode: themeMode ?? this.themeMode,
       routingPreset: routingPreset ?? this.routingPreset,
       customDirectDomains: customDirectDomains ?? this.customDirectDomains,
@@ -257,12 +268,14 @@ class AppSettings {
           subscriptionUpdateHours ?? this.subscriptionUpdateHours,
       activeNodeId:
           clearActiveNode ? null : (activeNodeId ?? this.activeNodeId),
-      activeProfileId: activeProfileId ?? this.activeProfileId,
+      activeProfileId:
+          clearActiveProfile ? null : (activeProfileId ?? this.activeProfileId),
     );
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-        'localeCode': localeCode,
+        'localeChoice': localeChoice,
+        'localeCode': localeChoice == 'system' ? 'en' : localeChoice,
         'themeMode': themeMode,
         'routingPreset': routingPreset.name,
         'customDirectDomains': customDirectDomains,
@@ -287,7 +300,7 @@ class AppSettings {
     List<String> asList(Object? v) =>
         v is List ? v.map((e) => '$e').toList() : const <String>[];
     return AppSettings(
-      localeCode: json['localeCode'] as String? ?? 'en',
+      localeChoice: _localeChoiceFromJson(json),
       themeMode: json['themeMode'] as String? ?? 'system',
       routingPreset: RoutingPreset.values.firstWhere(
         (e) => e.name == json['routingPreset'],
@@ -315,4 +328,20 @@ class AppSettings {
       activeProfileId: json['activeProfileId'] as String?,
     );
   }
+}
+
+/// Migrates stored locale settings. Builds before the device-locale fix
+/// defaulted to English and persisted 'en' whenever any setting changed,
+/// so a legacy 'en' cannot be told apart from the old default and is
+/// treated as "follow device" (the user can re-pick English explicitly,
+/// which is then stored as a choice). A legacy 'fa' could only come
+/// from an explicit pick, so it stays explicit.
+String _localeChoiceFromJson(Map<String, dynamic> json) {
+  final choice = json['localeChoice'] as String?;
+  if (choice == 'en' || choice == 'fa' || choice == 'system') {
+    return choice!;
+  }
+  final legacy = json['localeCode'] as String?;
+  if (legacy == 'fa') return 'fa';
+  return 'system';
 }

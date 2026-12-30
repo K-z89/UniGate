@@ -7,11 +7,15 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"sort"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Mrzinex/UniGate/core/parser"
@@ -40,14 +44,132 @@ type Result struct {
 	Protocol string  `json:"protocol"`
 	DelayMs  float64 `json:"delay_ms"` // -1 on failure
 	Error    string  `json:"error,omitempty"`
+	// ErrorKind classifies Error for display: timeout, dns, refused,
+	// unreachable, reset, cancelled, protect_failed or other. The app
+	// previously labelled every failure "Timeout", which hid DNS and
+	// credential failures behind a network-looking message.
+	ErrorKind string `json:"error_kind,omitempty"`
 }
 
-// TCPPing measures one TCP connect to addr, returning elapsed milliseconds.
-func TCPPing(ctx context.Context, addr string, timeout time.Duration) (float64, error) {
+// Error kinds returned in Result.ErrorKind / Stability.ErrorKind.
+const (
+	ErrKindTimeout       = "timeout"
+	ErrKindDNS           = "dns"
+	ErrKindRefused       = "refused"
+	ErrKindUnreachable   = "unreachable"
+	ErrKindReset         = "reset"
+	ErrKindCancelled     = "cancelled"
+	ErrKindProtectFailed = "protect_failed"
+	ErrKindOther         = "other"
+)
+
+// ClassifyError maps a dial/probe error to a stable ErrorKind. It never
+// returns the empty string for a non-nil error.
+func ClassifyError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return ErrKindCancelled
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) {
+		return ErrKindTimeout
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.IsTimeout {
+			return ErrKindTimeout
+		}
+		return ErrKindDNS
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return ErrKindTimeout
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return ErrKindRefused
+	}
+	if errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL) {
+		return ErrKindUnreachable
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return ErrKindReset
+	}
+	if errors.Is(err, syscall.ETIMEDOUT) {
+		return ErrKindTimeout
+	}
+	// String fallbacks cover platforms whose errno values differ
+	// (Windows WSA* codes) and errors wrapped by sing-box, which
+	// flatten the cause chain into text.
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "protect"):
+		return ErrKindProtectFailed
+	case strings.Contains(msg, "connection refused"),
+		strings.Contains(msg, "actively refused"):
+		return ErrKindRefused
+	case strings.Contains(msg, "no such host"),
+		strings.Contains(msg, "server misbehaving"),
+		strings.Contains(msg, "name resolution"),
+		strings.Contains(msg, "no network connection"): // Android netd DNS failure text
+		return ErrKindDNS
+	case strings.Contains(msg, "i/o timeout"),
+		strings.Contains(msg, "deadline exceeded"),
+		strings.Contains(msg, "timed out"),
+		strings.Contains(msg, "timeout"):
+		return ErrKindTimeout
+	case strings.Contains(msg, "network is unreachable"),
+		strings.Contains(msg, "no route to host"),
+		strings.Contains(msg, "host is unreachable"):
+		return ErrKindUnreachable
+	case strings.Contains(msg, "connection reset"),
+		strings.Contains(msg, "broken pipe"):
+		return ErrKindReset
+	case strings.Contains(msg, "context canceled"),
+		strings.Contains(msg, "context cancelled"):
+		return ErrKindCancelled
+	}
+	return ErrKindOther
+}
+
+// DialControl is a net.Dialer Control hook. On Android the bridge
+// supplies one that calls VpnService.protect on the probe socket:
+// without it, a probe issued while the VPN is up is routed into the
+// TUN (unless the app package is excluded from the VPN) and dies
+// there, reporting a timeout for a healthy node.
+type DialControl func(network, address string, c syscall.RawConn) error
+
+// ProtectControl adapts a socket protector (fd -> protected) to a
+// DialControl. A false return aborts the dial with a protect error
+// instead of silently looping into the tunnel.
+func ProtectControl(protect func(fd int) bool) DialControl {
+	if protect == nil {
+		return nil
+	}
+	return func(_, _ string, c syscall.RawConn) error {
+		var protectErr error
+		err := c.Control(func(fd uintptr) {
+			if !protect(int(fd)) {
+				protectErr = fmt.Errorf("socket protect failed for fd %d", fd)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		return protectErr
+	}
+}
+
+// TCPPing measures one TCP connect to addr, returning elapsed
+// milliseconds. control may be nil; see DialControl.
+func TCPPing(ctx context.Context, addr string, timeout time.Duration, control DialControl) (float64, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	dialer := net.Dialer{Timeout: timeout}
+	dialer := net.Dialer{Timeout: timeout, Control: control}
 	start := time.Now()
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -63,7 +185,7 @@ func TCPPing(ctx context.Context, addr string, timeout time.Duration) (float64, 
 // their server port as a reachability/latency proxy; many such servers do
 // not listen on TCP, in which case DelayMs is -1 and Error explains why —
 // use Real Delay for those when the engine is linked.
-func PingNodes(ctx context.Context, nodes []parser.Node, timeout time.Duration, concurrency int) []Result {
+func PingNodes(ctx context.Context, nodes []parser.Node, timeout time.Duration, concurrency int, control DialControl) []Result {
 	if concurrency <= 0 {
 		concurrency = 16
 	}
@@ -81,7 +203,7 @@ func PingNodes(ctx context.Context, nodes []parser.Node, timeout time.Duration, 
 				results[i] = resultFor(node, -1, ctx.Err())
 				return
 			}
-			delay, err := TCPPing(ctx, node.Addr(), timeout)
+			delay, err := TCPPing(ctx, node.Hydrated().Addr(), timeout, control)
 			results[i] = resultFor(node, delay, err)
 		}(i, node)
 	}
@@ -97,6 +219,7 @@ func resultFor(node parser.Node, delay float64, err error) Result {
 	if err != nil {
 		r.DelayMs = -1
 		r.Error = err.Error()
+		r.ErrorKind = ClassifyError(err)
 	}
 	return r
 }
@@ -119,6 +242,9 @@ type Stability struct {
 	LossPct  float64 `json:"loss_pct"`  // 0-100
 	StdDevMs float64 `json:"stddev_ms"`
 	Score    float64 `json:"score"` // lower is better; see RankGaming
+	// ErrorKind classifies the last failed sample when nothing was
+	// received (see Result.ErrorKind); empty when probes succeeded.
+	ErrorKind string `json:"error_kind,omitempty"`
 }
 
 // ComputeStability is the pure math core of the gaming probe, unit-tested
@@ -174,7 +300,7 @@ func ComputeStability(samples []Sample) Stability {
 
 // GamingProbe bursts count TCP connects to the node, interval apart, and
 // summarises RTT/jitter/loss. Defaults: 20 samples, 100ms interval, 2s timeout.
-func GamingProbe(ctx context.Context, node parser.Node, count int, interval, timeout time.Duration) Stability {
+func GamingProbe(ctx context.Context, node parser.Node, count int, interval, timeout time.Duration, control DialControl) Stability {
 	if count <= 0 {
 		count = 20
 	}
@@ -184,7 +310,9 @@ func GamingProbe(ctx context.Context, node parser.Node, count int, interval, tim
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+	node = node.Hydrated()
 	samples := make([]Sample, 0, count)
+	var lastErr error
 	for i := 0; i < count; i++ {
 		if i > 0 && interval > 0 {
 			select {
@@ -195,11 +323,17 @@ func GamingProbe(ctx context.Context, node parser.Node, count int, interval, tim
 			case <-time.After(interval):
 			}
 		}
-		delay, err := TCPPing(ctx, node.Addr(), timeout)
+		delay, err := TCPPing(ctx, node.Addr(), timeout, control)
+		if err != nil {
+			lastErr = err
+		}
 		samples = append(samples, Sample{RTTms: delay, OK: err == nil})
 	}
 	st := ComputeStability(samples)
 	st.Name = node.Name
+	if st.Received == 0 && lastErr != nil {
+		st.ErrorKind = ClassifyError(lastErr)
+	}
 	return st
 }
 

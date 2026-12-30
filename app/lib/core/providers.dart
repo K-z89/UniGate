@@ -9,6 +9,7 @@ import 'core_bridge.dart';
 import 'database.dart';
 import 'log_redact.dart';
 import 'models.dart';
+import 'profile_title.dart';
 import 'secure_store.dart';
 import 'subscription_scheduler.dart';
 import 'traffic.dart';
@@ -19,29 +20,65 @@ final coreBridgeProvider = Provider<CoreBridge>((ref) => createDefaultBridge());
 final diagnosticsLogProvider =
     Provider<DiagnosticsLog>((ref) => DiagnosticsLog());
 
+/// Whether persisted settings have finished loading. Until this is
+/// true the settings state is still the built-in defaults, and the UI
+/// must not present them as truth (that is how a Persian device
+/// flashed English and "no node selected" on startup).
+final settingsLoadedProvider = StateProvider<bool>((ref) => false);
+
 class SettingsNotifier extends StateNotifier<AppSettings> {
   SettingsNotifier(this._ref) : super(const AppSettings()) {
-    _load();
+    _ready = _load();
   }
 
   final Ref _ref;
+  late final Future<void> _ready;
+  Future<void> _queue = Future<void>.value();
+
+  /// Completes once persisted settings have been loaded (or failed).
+  Future<void> get ready => _ready;
 
   Future<void> _load() async {
     try {
       state = await _ref.read(databaseProvider).loadSettings();
     } on Object catch (e) {
       _ref.read(diagnosticsLogProvider).add('settings load failed: $e');
+    } finally {
+      _ref.read(settingsLoadedProvider.notifier).state = true;
     }
   }
 
-  Future<void> update(AppSettings next) async {
-    state = next;
-    try {
-      await _ref.read(databaseProvider).saveSettings(next);
-    } on Object catch (e) {
-      _ref.read(diagnosticsLogProvider).add('settings save failed: $e');
-    }
+  /// Applies [change] to the current (loaded) settings and persists
+  /// the result. Mutations are serialized and gated on the initial
+  /// load: previously a tap before the load finished saved a copy of
+  /// the defaults over the stored settings, and the late load then
+  /// replaced the in-memory state, silently dropping the selection.
+  Future<void> mutate(AppSettings Function(AppSettings current) change) {
+    final run = _queue.then((_) async {
+      await _ready;
+      final next = change(state);
+      state = next;
+      try {
+        await _ref.read(databaseProvider).saveSettings(next);
+      } on Object catch (e) {
+        _ref.read(diagnosticsLogProvider).add('settings save failed: $e');
+      }
+    });
+    _queue = run.catchError((Object _) {});
+    return run;
   }
+
+  Future<void> update(AppSettings next) => mutate((_) => next);
+
+  /// Persists [node] as the selected node (survives disconnect and
+  /// app restart; the Profiles "Active" badge and the Home connect
+  /// button both read this same selection).
+  Future<void> selectNode(NodeProfile node) => mutate(
+        (current) => current.copyWith(
+          activeNodeId: node.id,
+          activeProfileId: node.profileId,
+        ),
+      );
 }
 
 final settingsProvider =
@@ -75,6 +112,19 @@ class LibraryState {
   }
 }
 
+/// The node the connect button acts on: the persisted selection when
+/// it still exists, otherwise the first node of the selected profile,
+/// otherwise the first node. Library reconciliation persists this
+/// fallback, so the Home node and the Profiles "Active" badge agree.
+NodeProfile? resolveSelectedNode(LibraryState library, AppSettings settings) {
+  final selected = library.nodeById(settings.activeNodeId);
+  if (selected != null) return selected;
+  for (final node in library.nodes) {
+    if (node.profileId == settings.activeProfileId) return node;
+  }
+  return library.nodes.isEmpty ? null : library.nodes.first;
+}
+
 class LibraryNotifier extends StateNotifier<LibraryState> {
   LibraryNotifier(this._ref) : super(const LibraryState()) {
     reload();
@@ -82,7 +132,21 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
 
   final Ref _ref;
 
-  Future<void> reload() async {
+  // Import/refresh/delete/reload are serialized: a reload snapshot
+  // taken before an import landed used to overwrite the imported
+  // nodes in UI state (Home then claimed no node was selected while
+  // Profiles still showed them).
+  Future<void> _queue = Future<void>.value();
+
+  Future<T> _serialized<T>(Future<T> Function() op) {
+    final run = _queue.then((_) => op());
+    _queue = run.then<void>((_) {}, onError: (Object _) {});
+    return run;
+  }
+
+  Future<void> reload() => _serialized(_reload);
+
+  Future<void> _reload() async {
     try {
       final db = _ref.read(databaseProvider);
       final results = await Future.wait<Object>(<Future<Object>>[
@@ -96,21 +160,49 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         mtproto: results[2] as List<MtProtoProxy>,
         loading: false,
       );
+      await _reconcileSelection();
     } on Object catch (e) {
       _ref.read(diagnosticsLogProvider).add('library load failed: $e');
       state = const LibraryState(loading: false);
     }
   }
 
-  Future<int> importRaw(String raw, ImportKind kind) async {
+  /// Self-heals the persisted selection after every library change:
+  /// if the selected node is gone (deleted profile, stale id from an
+  /// older build, first import with nothing selected) the fallback
+  /// node becomes the persisted selection, so Home, the connect
+  /// button and the "Active" badge always agree. With no nodes left
+  /// the selection is cleared.
+  Future<void> _reconcileSelection() async {
+    final settingsNotifier = _ref.read(settingsProvider.notifier);
+    await settingsNotifier.ready;
+    final settings = _ref.read(settingsProvider);
+    if (state.nodes.isEmpty) {
+      if (settings.activeNodeId != null || settings.activeProfileId != null) {
+        await settingsNotifier.mutate(
+          (current) =>
+              current.copyWith(clearActiveNode: true, clearActiveProfile: true),
+        );
+      }
+      return;
+    }
+    if (state.nodeById(settings.activeNodeId) != null) return;
+    final fallback = resolveSelectedNode(state, settings);
+    if (fallback != null) await settingsNotifier.selectNode(fallback);
+  }
+
+  Future<int> importRaw(String raw, ImportKind kind) =>
+      _serialized(() => _importRaw(raw, kind));
+
+  Future<int> _importRaw(String raw, ImportKind kind) async {
     final bridge = _ref.read(coreBridgeProvider);
     final db = _ref.read(databaseProvider);
     final secure = _ref.read(secureStoreProvider);
     final result = await bridge.parseImport(raw);
     final now = DateTime.now().millisecondsSinceEpoch;
     final profileId = 'profile-$now';
-    final title = result.subscription?.title ??
-        (result.nodes.isNotEmpty ? result.nodes.first.name : result.type);
+    final title =
+        resolveImportedProfileTitle(result, kind: kind, rawInput: raw);
     String? subscriptionSecretKey;
     if (kind == ImportKind.subscriptionUrl) {
       subscriptionSecretKey = SecureStore.subscriptionUrlKey(profileId);
@@ -119,7 +211,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     await db.insertProfile(
       Profile(
         id: profileId,
-        title: title.isEmpty ? result.type : title,
+        title: title,
         sourceType: result.type,
         subscriptionSecretKey: subscriptionSecretKey,
         subscription: result.subscription,
@@ -132,7 +224,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
           'import type=${result.type} nodes=${result.nodes.length} '
           'mtproto=${result.mtproto.length}',
         );
-    await reload();
+    await _reload();
     return count;
   }
 
@@ -185,7 +277,10 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// the HTTPS fetch and parses quota headers), replacing its nodes and
   /// quota metadata. The stored URL stays in secure storage and is never
   /// logged. On failure the previous nodes are kept.
-  Future<void> refreshSubscription(Profile profile) async {
+  Future<void> refreshSubscription(Profile profile) =>
+      _serialized(() => _refreshSubscription(profile));
+
+  Future<void> _refreshSubscription(Profile profile) async {
     final secretKey = profile.subscriptionSecretKey;
     if (secretKey == null) return;
     final secure = _ref.read(secureStoreProvider);
@@ -203,6 +298,12 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         'Subscription refresh returned no nodes; keeping previous nodes.',
       );
     }
+    // Node ids are positional within the profile, so a reordered
+    // subscription would silently repoint the persisted selection at
+    // a different node. Remember the selected node's identity and
+    // re-select the matching node after the swap.
+    final settings = _ref.read(settingsProvider);
+    final selectedBefore = state.nodeById(settings.activeNodeId);
     final db = _ref.read(databaseProvider);
     for (final node in state.nodes.where((n) => n.profileId == profile.id)) {
       await secure.delete(node.secretKey);
@@ -212,16 +313,39 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     }
     await db.deleteProfileChildren(profile.id);
     await _storeChildren(profile.id, result);
+    final title = resolveImportedProfileTitle(
+      result,
+      kind: ImportKind.subscriptionUrl,
+      rawInput: url,
+    );
     await db.updateProfileSubscription(
       profile.id,
       result.subscription ?? profile.subscription,
       DateTime.now().millisecondsSinceEpoch,
+      title: title.isEmpty ? null : title,
     );
     _ref.read(diagnosticsLogProvider).add(
           'subscription refreshed profile=${profile.id} '
           'nodes=${result.nodes.length}',
         );
-    await reload();
+    if (selectedBefore != null && selectedBefore.profileId == profile.id) {
+      final fresh = await db.nodes();
+      NodeProfile? match;
+      for (final node in fresh.where((n) => n.profileId == profile.id)) {
+        if (node.name == selectedBefore.name &&
+            node.server == selectedBefore.server &&
+            node.port == selectedBefore.port &&
+            node.protocol == selectedBefore.protocol) {
+          match = node;
+          break;
+        }
+      }
+      match ??= fresh.where((n) => n.profileId == profile.id).firstOrNull;
+      if (match != null) {
+        await _ref.read(settingsProvider.notifier).selectNode(match);
+      }
+    }
+    await _reload();
   }
 
   Future<void> refreshSubscriptionById(String profileId) async {
@@ -234,7 +358,10 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     }
   }
 
-  Future<void> deleteProfile(Profile profile) async {
+  Future<void> deleteProfile(Profile profile) =>
+      _serialized(() => _deleteProfile(profile));
+
+  Future<void> _deleteProfile(Profile profile) async {
     final db = _ref.read(databaseProvider);
     final secure = _ref.read(secureStoreProvider);
     for (final node in state.nodes.where((n) => n.profileId == profile.id)) {
@@ -246,7 +373,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final subKey = profile.subscriptionSecretKey;
     if (subKey != null) await secure.delete(subKey);
     await db.deleteProfile(profile.id);
-    await reload();
+    await _reload();
   }
 }
 
@@ -424,6 +551,10 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
       }
       await bridge.start(built.config);
       _traffic.begin();
+      // The node we actually connected to becomes the persisted
+      // selection (covers tray/quick-switcher/Auto-Pilot paths), so
+      // disconnect and restart keep showing and reusing it.
+      await _ref.read(settingsProvider.notifier).selectNode(node);
       state = ConnectionState(
         running: true,
         activeTag: built.activeTag ?? node.tag,
@@ -501,11 +632,7 @@ class ConnectionNotifier extends StateNotifier<ConnectionState> {
       if (best == null || result.ms! < best.ms!) best = result;
     }
     final node = library.nodeById(best?.id) ?? library.nodes.first;
-    await _ref.read(settingsProvider.notifier).update(
-          _ref
-              .read(settingsProvider)
-              .copyWith(activeNodeId: node.id, activeProfileId: node.profileId),
-        );
+    await _ref.read(settingsProvider.notifier).selectNode(node);
     await connect(node);
   }
 }
@@ -515,21 +642,35 @@ final connectionProvider =
   ConnectionNotifier.new,
 );
 
-final statsProvider = StreamProvider<CoreStats>((ref) {
+/// Polls core traffic stats once a second, but only while connected
+/// and never with overlapping calls. The old periodic+asyncMap version
+/// polled even while disconnected and queued a call every second
+/// behind long core operations (probe/subscription fetch share the
+/// native single-thread executor), so readings arrived stale or not
+/// at all and the UI sat at 0 B/s. A failed/timed-out poll yields
+/// `available: false` instead of fake zeros.
+final statsProvider = StreamProvider<CoreStats>((ref) async* {
+  final running = ref.watch(
+    connectionProvider.select((connection) => connection.running),
+  );
+  if (!running) {
+    yield const CoreStats();
+    return;
+  }
   final bridge = ref.watch(coreBridgeProvider);
-  return Stream<int>.periodic(const Duration(seconds: 1), (i) => i)
-      .asyncMap((_) async {
+  while (true) {
     try {
-      final stats = await bridge.stats();
+      final stats = await bridge.stats().timeout(const Duration(seconds: 2));
       ref
           .read(connectionProvider.notifier)
           .trafficTracker
           .observe(stats.upTotal, stats.downTotal);
-      return stats;
+      yield stats;
     } on Object {
-      return const CoreStats();
+      yield const CoreStats(available: false);
     }
-  });
+    await Future<void>.delayed(const Duration(seconds: 1));
+  }
 });
 
 /// Subscription auto-update scheduler, armed from the stored interval and
@@ -581,8 +722,25 @@ final usageProvider = FutureProvider<List<UsageDay>>((ref) async {
   }
 });
 
-class ProbeNotifier extends StateNotifier<Map<String, ProbeResult>> {
-  ProbeNotifier(this._ref) : super(const <String, ProbeResult>{});
+class ProbeState {
+  const ProbeState({
+    this.results = const <String, ProbeResult>{},
+    this.probingIds = const <String>{},
+  });
+
+  final Map<String, ProbeResult> results;
+
+  /// Nodes with a probe currently in flight, so the UI can show
+  /// progress instead of leaving the previous result (or nothing)
+  /// on screen for the whole real-delay test.
+  final Set<String> probingIds;
+
+  ProbeResult? operator [](String id) => results[id];
+  bool isProbing(String id) => probingIds.contains(id);
+}
+
+class ProbeNotifier extends StateNotifier<ProbeState> {
+  ProbeNotifier(this._ref) : super(const ProbeState());
 
   final Ref _ref;
 
@@ -636,12 +794,20 @@ class ProbeNotifier extends StateNotifier<Map<String, ProbeResult>> {
     List<Map<String, dynamic>> payload,
     ProbeKind kind,
   ) async {
+    final ids = payload.map((node) => '${node['id']}').toSet();
+    state = ProbeState(
+      results: state.results,
+      probingIds: <String>{...state.probingIds, ...ids},
+    );
     try {
       final results = await _ref.read(coreBridgeProvider).probe(payload, kind);
-      state = <String, ProbeResult>{
-        ...state,
-        for (final result in results) result.id: result,
-      };
+      state = ProbeState(
+        results: <String, ProbeResult>{
+          ...state.results,
+          for (final result in results) result.id: result,
+        },
+        probingIds: state.probingIds.difference(ids),
+      );
       return results;
     } on Object catch (e) {
       _ref.read(diagnosticsLogProvider).add('probe ${kind.name} failed: $e');
@@ -650,19 +816,20 @@ class ProbeNotifier extends StateNotifier<Map<String, ProbeResult>> {
             (node) => ProbeResult(id: '${node['id']}', error: '$e'),
           )
           .toList();
-      state = <String, ProbeResult>{
-        ...state,
-        for (final result in failed) result.id: result,
-      };
+      state = ProbeState(
+        results: <String, ProbeResult>{
+          ...state.results,
+          for (final result in failed) result.id: result,
+        },
+        probingIds: state.probingIds.difference(ids),
+      );
       return failed;
     }
   }
 }
 
 final probeProvider =
-    StateNotifierProvider<ProbeNotifier, Map<String, ProbeResult>>(
-  ProbeNotifier.new,
-);
+    StateNotifierProvider<ProbeNotifier, ProbeState>(ProbeNotifier.new);
 
 String encodeSettingsForLog(AppSettings settings) =>
     redactSecrets(jsonEncode(settings.toJson()));

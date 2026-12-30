@@ -85,6 +85,7 @@ class ImportResult {
     required this.nodes,
     required this.mtproto,
     this.subscription,
+    this.subscriptionHost,
     this.warnings = const <String>[],
   });
 
@@ -92,6 +93,11 @@ class ImportResult {
   final List<ImportedNode> nodes;
   final List<ImportedMtProto> mtproto;
   final SubscriptionInfo? subscription;
+
+  /// Host of the subscription URL the core fetched, if any. Only the
+  /// host is kept (fallback profile title); the full URL carries the
+  /// account token and is discarded here.
+  final String? subscriptionHost;
   final List<String> warnings;
 
   factory ImportResult.fromJson(Map<String, dynamic> json) {
@@ -112,11 +118,18 @@ class ImportResult {
               sub.map((k, v) => MapEntry('$k', v)),
             )
           : null,
+      subscriptionHost: sub is Map ? _hostOf(sub['url']) : null,
       warnings: warnings is List
           ? warnings.map((e) => '$e').toList()
           : const <String>[],
     );
   }
+}
+
+String? _hostOf(Object? url) {
+  if (url is! String || url.isEmpty) return null;
+  final host = Uri.tryParse(url)?.host;
+  return (host == null || host.isEmpty) ? null : host;
 }
 
 class CoreWarning {
@@ -204,6 +217,7 @@ class ProbeResult {
     this.jitterMs,
     this.lossPct,
     this.error,
+    this.errorKind,
   });
 
   final String id;
@@ -212,8 +226,34 @@ class ProbeResult {
   final double? lossPct;
   final String? error;
 
+  /// Structured failure classification from the core
+  /// (timeout/dns/refused/unreachable/reset/cancelled/protect_failed/
+  /// other/unavailable). Null on older cores; [failure] then falls
+  /// back to message matching.
+  final String? errorKind;
+
   bool get ok => ms != null && error == null;
+
+  /// Failure classification for display: only an actual timeout may be
+  /// labelled "Timeout"; DNS/refused/core errors are plain failures.
+  ProbeFailure? get failure {
+    if (ok) return null;
+    if (errorKind != null && errorKind!.isNotEmpty) {
+      return errorKind == 'timeout'
+          ? ProbeFailure.timeout
+          : ProbeFailure.failed;
+    }
+    final message = (error ?? '').toLowerCase();
+    if (message.contains('timeout') ||
+        message.contains('timed out') ||
+        message.contains('deadline')) {
+      return ProbeFailure.timeout;
+    }
+    return ProbeFailure.failed;
+  }
 }
+
+enum ProbeFailure { timeout, failed }
 
 class CoreStats {
   const CoreStats({
@@ -221,12 +261,18 @@ class CoreStats {
     this.downBps = 0,
     this.upTotal = 0,
     this.downTotal = 0,
+    this.available = true,
   });
 
   final int upBps;
   final int downBps;
   final int upTotal;
   final int downTotal;
+
+  /// False when the core has no traffic-counting engine in this
+  /// session (bridge.Stats.available): counters are then unknown, not
+  /// genuinely zero, and the UI must not present them as 0 B/s.
+  final bool available;
 
   factory CoreStats.fromJson(Map<String, dynamic> json) {
     int v(List<String> keys) {
@@ -242,6 +288,7 @@ class CoreStats {
       downBps: v(<String>['downlink_bps', 'downBps']),
       upTotal: v(<String>['uplink_bytes', 'upTotal']),
       downTotal: v(<String>['downlink_bytes', 'downTotal']),
+      available: json['available'] as bool? ?? true,
     );
   }
 }
@@ -363,6 +410,7 @@ List<ProbeResult> parseProbeResults(
             ? ((m['loss_pct'] ?? m['lossPct']) as num).toDouble()
             : null,
         error: failed ? (error ?? 'probe_failed') : null,
+        errorKind: m['error_kind'] as String?,
       ),
     );
   }

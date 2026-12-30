@@ -121,6 +121,48 @@ func (n Node) Addr() string {
 	return net.JoinHostPort(n.Server, strconv.Itoa(n.Port))
 }
 
+// HasCredentials reports whether the node carries the secret material its
+// protocol needs to actually connect (as opposed to a bare
+// name/protocol/server/port stub).
+func (n Node) HasCredentials() bool {
+	return n.UUID != "" || n.Password != "" || n.Username != "" ||
+		n.WireGuard != nil
+}
+
+// Hydrated returns a copy of the node with missing connection fields
+// restored from its Raw URI. Callers that persist only a node stub plus
+// the original URI (the app's probe payload does exactly this) would
+// otherwise build credential-less outbounds — empty UUID, no TLS, no
+// transport — that every real server rejects, which surfaces as a
+// blanket probe "timeout". Fields already set on the stub (name,
+// server, port, protocol) win over the parsed URI so renames and
+// endpoint overrides survive. A node that already has credentials, has
+// no URI raw form, or whose raw form does not parse is returned
+// unchanged; parse errors are deliberately swallowed here because they
+// can echo the raw secret-bearing URI.
+func (n Node) Hydrated() Node {
+	if n.HasCredentials() || !strings.Contains(n.Raw, "://") {
+		return n
+	}
+	parsed, err := ParseURI(n.Raw)
+	if err != nil {
+		return n
+	}
+	if n.Name != "" {
+		parsed.Name = n.Name
+	}
+	if n.Server != "" {
+		parsed.Server = n.Server
+	}
+	if n.Port != 0 {
+		parsed.Port = n.Port
+	}
+	if n.Protocol != "" {
+		parsed.Protocol = n.Protocol
+	}
+	return parsed
+}
+
 // SetExtra sets an Extra key, allocating the map lazily. Empty values are skipped.
 func (n *Node) SetExtra(key, value string) {
 	if value == "" {

@@ -77,6 +77,23 @@ object CoreEngine {
     fun status(): String = unwrap(Mobile.statusJSON())
 
     fun probe(nodesJson: String, kind: String): String {
+        // Probe sockets must bypass a running VPN or they route into
+        // the TUN and every node reports timeout. Register the live
+        // service's protect() when the tunnel is up; clear any stale
+        // protector (capturing a destroyed service) when it is not.
+        val service = UniGateVpnService.activeInstance
+        if (service != null && UniGateVpnService.isTunnelRunning()) {
+            unwrap(
+                Mobile.setSocketProtector(
+                    object : SocketProtector {
+                        override fun protect(fd: Long): Boolean =
+                            service.protectSocket(fd.toInt())
+                    }
+                )
+            )
+        } else {
+            clearProtector()
+        }
         val payload = JSONObject()
             .put("mode", kind)
             .put("nodes", JSONArray(nodesJson))
@@ -94,6 +111,15 @@ object CoreEngine {
     }
 
     fun version(): String = unwrap(Mobile.version())
+
+    /** Removes the registered socket protector, if any. */
+    fun clearProtector() {
+        try {
+            unwrap(Mobile.clearSocketProtector())
+        } catch (e: CoreUnavailableException) {
+            // Clearing is best-effort cleanup.
+        }
+    }
 
     /**
      * Starts the core on the TUN [fd] established by [UniGateVpnService].
